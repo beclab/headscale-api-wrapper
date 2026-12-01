@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	requestHeadscaleError int = 1001
-	internalPolicyPort        = 8001
+	requestHeadscaleError  int = 1001
+	internalPolicyPort         = 8001
+	userPreAuthKeyLifetime     = 5 * time.Minute
 )
 
 type response struct {
@@ -295,9 +296,9 @@ func getPreAuthKey(c *gin.Context) {
 	}
 	data := createPreAuthKeyRequest{
 		User:       uid,
-		Reusable:   true,
+		Reusable:   false,
 		Ephemeral:  false,
-		Expiration: time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+		Expiration: time.Now().UTC().Add(userPreAuthKeyLifetime).Format(time.RFC3339),
 	}
 	resp, err := createPreAuthKey(c.Request.Context(), &data, preauthkeyStr)
 	if err != nil {

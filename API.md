@@ -148,7 +148,7 @@ X-Authorization: Bearer <Olares AccessToken>
   "data": {
     "preAuthKey": {
       "key": "hskey-auth-...",
-      "reusable": true,
+      "reusable": false,
       "expiration": "2026-10-15T10:00:00Z",
       "user": {"name": "alice"}
     }
@@ -156,7 +156,7 @@ X-Authorization: Bearer <Olares AccessToken>
 }
 ```
 
-每次请求都会生成新的 key；有效期以响应中的 `expiration` 为准。
+每次请求都会生成新的 key，有效期为 5 分钟（以响应中的 `expiration` 为准），仅可用于一次设备注册。每台设备注册前应单独获取 key；过期或已使用后需重新获取。该有效期限制注册凭证，不是已注册设备的在线时长。此前已签发的 key 不会自动失效。
 
 ## 4. 设备接口（当前用户自己的设备）
 
