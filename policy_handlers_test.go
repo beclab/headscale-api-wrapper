@@ -124,7 +124,7 @@ func TestApplicationPortsHTTPReplacementAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestSubnetRouteHTTPReplacementPreservesMarker(t *testing.T) {
+func TestSubnetRouteHTTPReplacementRemovesOldManagedRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	backend := newPolicyTestBackend(t, `{"groups":{},"acls":[],"autoApprovers":{"routes":{"10.255.255.254/32":["tag:olares"],"192.168.31.0/24":["tag:olares"],"192.168.99.0/24":["tag:other"]}}}`)
 	routeFile := filepath.Join(t.TempDir(), "subnet-routes")
@@ -147,7 +147,7 @@ func TestSubnetRouteHTTPReplacementPreservesMarker(t *testing.T) {
 	if recorder := request(http.MethodPut, `{"routes":["192.168.40.0/24"]}`); recorder.Code != http.StatusOK {
 		t.Fatalf("PUT status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
-	if backend.writes != 1 || !strings.Contains(backend.policy, `192.168.40.0/24`) || !strings.Contains(backend.policy, `10.255.255.254/32`) || !strings.Contains(backend.policy, `192.168.99.0/24`) {
+	if backend.writes != 1 || !strings.Contains(backend.policy, `192.168.40.0/24`) || strings.Contains(backend.policy, `10.255.255.254/32`) || strings.Contains(backend.policy, `192.168.31.0/24`) || !strings.Contains(backend.policy, `192.168.99.0/24`) {
 		t.Fatalf("route replacement changed unrelated policy: writes=%d policy=%s", backend.writes, backend.policy)
 	}
 	file, err := os.ReadFile(routeFile)

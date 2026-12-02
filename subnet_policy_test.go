@@ -54,8 +54,11 @@ func TestSubnetIndependentUpdates(t *testing.T) {
 		t.Fatal("routes modified access")
 	}
 	a, _ := p.policyAutoApprovers()
-	if len(a.ExitNode) != 1 || len(a.Routes[subnetMarker]) != 1 || len(a.Routes["192.168.99.0/24"]) != 1 {
+	if len(a.ExitNode) != 1 || len(a.Routes["192.168.99.0/24"]) != 1 {
 		t.Fatal("unrelated approvals lost")
+	}
+	if _, exists := a.Routes["10.255.255.254/32"]; exists {
+		t.Fatal("old managed route retained")
 	}
 	approvals := string(p.fields["autoApprovers"])
 	rules := []subnetAccessRule{{Users: []string{"bob"}, Target: "192.168.3.10/32", Protocol: "tcp", Ports: []string{"445", "5000-5010"}}}
@@ -119,7 +122,7 @@ func TestSubnetRoutesReadIndependentOfACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes, err := p.subnetRoutes()
-	if err != nil || !reflect.DeepEqual(routes, []string{"192.168.1.0/24"}) {
+	if err != nil || !reflect.DeepEqual(routes, []string{"10.255.255.254/32", "192.168.1.0/24"}) {
 		t.Fatal(routes, err)
 	}
 }

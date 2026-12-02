@@ -17,7 +17,6 @@ import (
 
 const subnetAccessGroupPrefix = "group:subnet-access-"
 const subnetAccessOwner = "olares-subnet-access"
-const subnetMarker = "10.255.255.254/32"
 
 type subnetAccessRule struct {
 	Users    []string `json:"users"`
@@ -71,8 +70,8 @@ func saveSubnetDocument(ctx context.Context, p *policyDocument) error {
 	return err
 }
 
-// Exact tag:olares route approvers are owned by this API, except the
-// LarePass compatibility marker. Other approvers and exitNode are preserved.
+// Exact tag:olares route approvers are owned by this API.
+// Other approvers and exitNode are preserved.
 func (p *policyDocument) subnetRoutes() ([]string, error) {
 	a, err := p.policyAutoApprovers()
 	if err != nil {
@@ -80,7 +79,7 @@ func (p *policyDocument) subnetRoutes() ([]string, error) {
 	}
 	routes := []string{}
 	for route, tags := range a.Routes {
-		if route != subnetMarker && stringSlicesEqual(tags, []string{"tag:olares"}) {
+		if stringSlicesEqual(tags, []string{"tag:olares"}) {
 			routes = append(routes, route)
 		}
 	}
@@ -97,7 +96,7 @@ func (p *policyDocument) replaceSubnetRoutes(routes []string) error {
 		a.Routes = map[string][]string{}
 	}
 	for route, tags := range a.Routes {
-		if route != subnetMarker && stringSlicesEqual(tags, []string{"tag:olares"}) {
+		if stringSlicesEqual(tags, []string{"tag:olares"}) {
 			delete(a.Routes, route)
 		}
 	}
