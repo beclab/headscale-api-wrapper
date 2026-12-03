@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -121,12 +122,17 @@ func readOlaresResource(ctx context.Context, suffix string, result any) (bool, e
 type olaresUserAPI struct {
 	endpoint  string
 	token     string
+	tokenPath string
 	transport *http.Transport
 }
 
 // newOlaresUserAPI reads the service account on every call because the
 // projected token rotates.
 func newOlaresUserAPI() (*olaresUserAPI, error) {
+	return newOlaresAPI("/apis/iam.kubesphere.io/v1alpha2/users")
+}
+
+func newOlaresAPI(resourcePath string) (*olaresUserAPI, error) {
 	host := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST"))
 	port := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_PORT"))
 	if host == "" || port == "" {
@@ -150,8 +156,8 @@ func newOlaresUserAPI() (*olaresUserAPI, error) {
 	}
 
 	return &olaresUserAPI{
-		endpoint: fmt.Sprintf("https://%s/apis/iam.kubesphere.io/v1alpha2/users", net.JoinHostPort(host, port)),
-		token:    strings.TrimSpace(string(token)),
+		endpoint:  fmt.Sprintf("https://%s%s", net.JoinHostPort(host, port), resourcePath),
+		tokenPath: serviceAccountTokenPath,
 		transport: &http.Transport{TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    roots,
@@ -160,10 +166,29 @@ func newOlaresUserAPI() (*olaresUserAPI, error) {
 }
 
 func (a *olaresUserAPI) get(ctx context.Context, suffix string, timeout time.Duration) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.endpoint+suffix, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create Olares user request: %w", err)
+	return a.request(ctx, http.MethodGet, suffix, nil, "", timeout)
+}
+
+// Keep the transport, not the projected credential: kubelet rotates the file.
+func (a *olaresUserAPI) request(ctx context.Context, method, suffix string, body io.Reader, contentType string, timeout time.Duration) (*http.Response, error) {
+	token := a.token // Explicit test clients may use an in-memory credential.
+	if a.tokenPath != "" {
+		b, err := os.ReadFile(a.tokenPath)
+		if err != nil {
+			return nil, fmt.Errorf("read Kubernetes credential: %w", err)
+		}
+		token = strings.TrimSpace(string(b))
+		if token == "" {
+			return nil, errors.New("Kubernetes credential is empty")
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+a.token)
+	req, err := http.NewRequestWithContext(ctx, method, a.endpoint+suffix, body)
+	if err != nil {
+		return nil, fmt.Errorf("create Kubernetes request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 	return (&http.Client{Timeout: timeout, Transport: a.transport}).Do(req)
 }
