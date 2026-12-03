@@ -1,5 +1,17 @@
 # headscale-api-wrapper
 
+## Container image tags
+
+Every Release Docker build publishes `beclab/headscale-api-wrapper:sha-<7-character-commit>`
+in addition to the existing version tag (or `latest` fallback). Both tags refer to
+one multi-platform build for linux/amd64 and linux/arm64. The image labels include
+the full source revision for traceability.
+
+Use the SHA tag from the CI run for testing a specific commit. It is a Git commit
+identifier, not an image digest: rebuilding the same commit can replace that tag.
+Pin `beclab/headscale-api-wrapper@sha256:<digest>` when the exact image must remain
+unchanged across restarts.
+
 ## Split DNS synchronization
 
 Set `SPLIT_DNS_CONFIGMAP_NAME=headscale-split-dns` and `POD_NAMESPACE=os-network`
