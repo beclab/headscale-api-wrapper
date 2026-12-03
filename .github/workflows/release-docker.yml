@@ -33,11 +33,21 @@ jobs:
               id: get-latest-tag
               with:
                 fallback: latest           
+            - name: Docker SHA metadata
+              id: sha-meta
+              uses: docker/metadata-action@v5
+              with:
+                images: beclab/headscale-api-wrapper
+                flavor: latest=false
+                tags: type=sha,format=short
             - name: Build the docker image
               uses: docker/build-push-action@v3
               with:
                 context: .
                 file: Dockerfile
                 push: true
-                tags: beclab/headscale-api-wrapper:${{ steps.get-latest-tag.outputs.tag }}
+                tags: |
+                  beclab/headscale-api-wrapper:${{ steps.get-latest-tag.outputs.tag }}
+                  ${{ steps.sha-meta.outputs.tags }}
+                labels: ${{ steps.sha-meta.outputs.labels }}
                 platforms: linux/amd64,linux/arm64

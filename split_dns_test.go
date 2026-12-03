@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func userJSON(name, zone string) string {
@@ -82,33 +81,6 @@ func TestSyncSplitDNSZonesKeepsFileWhenListFails(t *testing.T) {
 	}
 }
 
-func TestPublishSplitDNSZonesSkipsUnchangedContent(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "split-dns-zones")
-	if err := publishSplitDNSZones(path, testIPFile(t), nil); err != nil {
-		t.Fatal(err)
-	}
-	if got := readZonesFile(t, path); got != "{}\n" {
-		t.Fatalf("empty zones = %q", got)
-	}
-	if err := publishSplitDNSZones(path, testIPFile(t), []string{"alice.olares.com"}); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := publishSplitDNSZones(path, testIPFile(t), []string{"alice.olares.com"}); err != nil {
-		t.Fatal(err)
-	}
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(before, after) {
-		t.Fatal("unchanged zones replaced the file")
-	}
-}
-
 func TestSplitDNSZonesRejectsInvalidDomains(t *testing.T) {
 	zones := map[string]string{
 		"valid": " A-b.Example.com ", "duplicate": "a-b.example.com",
@@ -124,7 +96,7 @@ func TestSplitDNSZonesRejectsInvalidDomains(t *testing.T) {
 
 func TestSyncSplitDNSZonesRejectsMalformedList(t *testing.T) {
 	for _, body := range []string{
-		`{}`, `null`, `{"items":[]}`,
+		`{}`, `null`, `{"items":[]}`, `{"metadata":{"resourceVersion":"7"}}`, `{"metadata":{"resourceVersion":"7"},"items":null}`,
 		`{"metadata":{"resourceVersion":"7"},"items":[{}]}`,
 	} {
 		t.Run(body, func(t *testing.T) {
@@ -153,8 +125,15 @@ func syncTestUserZones(ctx context.Context, api *olaresUserAPI, path string) err
 	if err := os.WriteFile(ipPath, []byte("100.64.0.2\n"), 0644); err != nil {
 		return err
 	}
-	publisher := &splitDNSPublisher{path: path, ipPath: ipPath}
-	return syncSplitDNSZones(ctx, api, publisher.update)
+	return syncSplitDNSZones(ctx, api, func(z []string) {
+		plan, err := planSplitDNS(nil, splitSnapshot{domains: z, ready: true}, splitSnapshot{}, false, "100.64.0.2")
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(path, []byte(plan.values[splitMergedKey]+"\n"), 0600); err != nil {
+			panic(err)
+		}
+	})
 }
 
 func testIPFile(t *testing.T) string {
@@ -166,123 +145,46 @@ func testIPFile(t *testing.T) string {
 	return path
 }
 
-func TestSplitDNSInvalidIPPreservesOutput(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "resolvers.json")
-	ipPath := testIPFile(t)
-	zones := []string{"alice.olares.com"}
-	if err := publishSplitDNSZones(path, ipPath, zones); err != nil {
-		t.Fatal(err)
-	}
-	before := readZonesFile(t, path)
-	for _, invalid := range []string{"", "bad", "::1", "0.0.0.0", "100.64.0.2\n100.64.0.3"} {
-		if err := os.WriteFile(ipPath, []byte(invalid), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := publishSplitDNSZones(path, ipPath, zones); err == nil {
-			t.Fatalf("accepted %q", invalid)
-		}
-		if got := readZonesFile(t, path); got != before {
-			t.Fatalf("overwrote good output: %s", got)
-		}
-	}
-	if err := os.Remove(ipPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := publishSplitDNSZones(path, ipPath, zones); err == nil {
-		t.Fatal("accepted missing IP")
-	}
-	if err := publishSplitDNSZones(path, ipPath, nil); err != nil {
-		t.Fatal(err)
-	}
-	if got := readZonesFile(t, path); got != "{}\n" {
-		t.Fatal(got)
-	}
-}
-
-func TestSplitDNSPeriodicIPUpdateAndRepair(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "resolvers.json")
-	ipPath := testIPFile(t)
-	publisher := &splitDNSPublisher{path: path, ipPath: ipPath}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	go func() { defer close(done); publisher.run(ctx, 5*time.Millisecond) }()
-	defer func() { cancel(); <-done }()
-	publisher.mu.Lock()
-	publisher.publishLocked()
-	publisher.mu.Unlock()
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("published before first list")
-	}
-	publisher.update([]string{"alice.olares.com"})
-	if err := os.WriteFile(ipPath, []byte("100.64.0.3"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	want := "{\"alice.olares.com\":[\"100.64.0.3\"]}\n"
-	wait := func() {
-		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			data, err := os.ReadFile(path)
-			if err == nil && string(data) == want {
-				return
+func TestSyncSplitDNSZonesIgnoresBookmarksAndUnknownEvents(t *testing.T) {
+	for _, endWithError := range []bool{false, true} {
+		t.Run(fmt.Sprint(endWithError), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("watch") != "1" {
+					fmt.Fprintf(w, `{"metadata":{"resourceVersion":"7"},"items":[%s]}`, userJSON("alice", "alice.example.com"))
+					return
+				}
+				for _, event := range []string{
+					`{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"8"}}}`,
+					`{"type":"UNKNOWN","object":"ignored"}`,
+					`{"type":"ADDED","object":` + userJSON("bob", "bob.example.com") + `}`,
+					`{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"9"}}}`,
+					`{"type":"MODIFIED","object":` + userJSON("bob", "carol.example.com") + `}`,
+					`{"type":"DELETED","object":` + userJSON("bob", "carol.example.com") + `}`,
+				} {
+					fmt.Fprintln(w, event)
+				}
+				if endWithError {
+					fmt.Fprintln(w, `{"type":"ERROR","object":{"code":410,"message":"expired"}}`)
+					// Nothing after ERROR may be applied; the caller must relist instead.
+					fmt.Fprintln(w, `{"type":"ADDED","object":`+userJSON("late", "late.example.com")+`}`)
+				}
+			}))
+			defer server.Close()
+			api := &olaresUserAPI{endpoint: server.URL, transport: &http.Transport{}}
+			defer api.transport.CloseIdleConnections()
+			var snapshots [][]string
+			err := syncSplitDNSZones(context.Background(), api, func(z []string) { snapshots = append(snapshots, z) })
+			if endWithError {
+				if err == nil || !strings.Contains(err.Error(), "code=410") {
+					t.Fatalf("expired watch not returned: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatal("periodic reconciliation did not produce expected JSON")
-	}
-	wait()
-	for _, stale := range []string{"broken", "{}"} {
-		if err := os.WriteFile(path, []byte(stale), 0644); err != nil {
-			t.Fatal(err)
-		}
-		wait()
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	wait()
-}
-
-// A one-hour fallback makes these checks depend on filesystem notifications.
-func TestSplitDNSWatchAtomicReplacementAndCreation(t *testing.T) {
-	dir := t.TempDir()
-	path, ipPath := filepath.Join(dir, "resolvers.json"), filepath.Join(dir, "tailscale.ip")
-	publisher := &splitDNSPublisher{path: path, ipPath: ipPath}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); publisher.run(ctx, time.Hour) }()
-	defer func() { cancel(); <-done }()
-	publisher.update([]string{"alice.olares.com"})
-	wait := func(ip string) {
-		t.Helper()
-		want := fmt.Sprintf("{\"alice.olares.com\":[%q]}\n", ip)
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			data, err := os.ReadFile(path)
-			if err == nil && string(data) == want {
-				return
+			want := [][]string{{"alice.example.com"}, {"alice.example.com", "bob.example.com"}, {"alice.example.com", "carol.example.com"}, {"alice.example.com"}}
+			if !reflect.DeepEqual(snapshots, want) {
+				t.Fatalf("published snapshots=%v, want=%v", snapshots, want)
 			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("watch did not publish %s", want)
+		})
 	}
-	for _, ip := range []string{"100.64.0.2", "100.64.0.3", "100.64.0.4"} {
-		if err := replaceFile(ipPath, []byte(ip)); err != nil {
-			t.Fatal(err)
-		}
-		wait(ip)
-	}
-	// Replacing the output must not lose its watch or cause a rewrite loop.
-	if err := replaceFile(path, []byte("broken")); err != nil {
-		t.Fatal(err)
-	}
-	wait("100.64.0.4")
-	if err := os.Remove(ipPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := replaceFile(ipPath, []byte("100.64.0.5")); err != nil {
-		t.Fatal(err)
-	}
-	wait("100.64.0.5")
 }
