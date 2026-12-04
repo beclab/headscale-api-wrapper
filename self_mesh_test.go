@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/beclab/lldap/clients/go/client"
 	"github.com/gin-gonic/gin"
 )
 
@@ -17,7 +18,11 @@ const meshPolicy = `{"groups":{"group:self-mesh":["bob@"],"group:exit-users":["b
 
 func TestSelfMeshHTTP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	stored := meshPolicy
+	directory := testDirectory(t)
+	const ownerUUID = "33333333-3333-3333-8333-333333333333"
+	*directory = append(*directory, client.User{ID: "owner", UUID: ownerUUID})
+	storedPolicy := strings.NewReplacer("alice@", "u-"+aliceUUID+"@", "bob@", "u-"+bobUUID+"@", "owner@", "u-"+ownerUUID+"@").Replace(meshPolicy)
+	stored := storedPolicy
 	writes := 0
 	failWrite := false
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +47,7 @@ func TestSelfMeshHTTP(t *testing.T) {
 			}
 			json.NewEncoder(w).Encode(map[string]string{"policy": stored})
 		case "/user":
-			fmt.Fprint(w, `{"users":[{"id":"1","name":"alice"}]}`)
+			fmt.Fprint(w, `{"users":[{"id":"1","name":"u-11111111-1111-3111-8111-111111111111"}]}`)
 		default:
 			t.Errorf("unexpected upstream request %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -55,7 +60,7 @@ func TestSelfMeshHTTP(t *testing.T) {
 		if token != "alice-session" {
 			return tokenClaims{}, fmt.Errorf("invalid session")
 		}
-		return tokenClaims{Username: "alice"}, nil
+		return tokenClaims{Username: "alice", IssuedAt: 1767225601}, nil
 	}
 	defer func() { url = oldURL; verifySessionToken = oldVerify }()
 	router := gin.New()
@@ -120,7 +125,7 @@ func TestSelfMeshHTTP(t *testing.T) {
 	}
 	var got, want interface{}
 	json.Unmarshal([]byte(stored), &got)
-	json.Unmarshal([]byte(meshPolicy), &want)
+	json.Unmarshal([]byte(storedPolicy), &want)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unrelated policy changed: %s", stored)
 	}

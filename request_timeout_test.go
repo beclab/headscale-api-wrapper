@@ -42,6 +42,7 @@ func TestCanceledRequestCannotAcquireFreePolicyLock(t *testing.T) {
 }
 
 func TestHeadscaleTimeoutReleasesPolicyLock(t *testing.T) {
+	testDirectory(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
@@ -56,6 +57,7 @@ func TestHeadscaleTimeoutReleasesPolicyLock(t *testing.T) {
 	if len(policyUpdateMu) != 0 {
 		t.Fatal("downstream timeout leaked policy lock")
 	}
+	newUUIDPolicyTestBackend(t, `{"acls":[]}`, "alice")
 	c, _ = timeoutTestContext(context.Background())
 	if !lockPolicy(c) {
 		t.Fatal("next request could not acquire lock")
@@ -64,6 +66,7 @@ func TestHeadscaleTimeoutReleasesPolicyLock(t *testing.T) {
 }
 
 func TestHeadscaleUserLookupHonorsCancellation(t *testing.T) {
+	testDirectory(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
@@ -76,5 +79,26 @@ func TestHeadscaleUserLookupHonorsCancellation(t *testing.T) {
 	_, err := resolveUserIDString(ctx, "alice")
 	if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("lookup did not stop at deadline: %v", err)
+	}
+}
+
+func TestUUIDPolicyLockDoesNotReadHeadscaleUsers(t *testing.T) {
+	testDirectory(t)
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	oldURL := url
+	url = server.URL
+	t.Cleanup(func() { url = oldURL })
+	c, _ := timeoutTestContext(context.Background())
+	if !lockPolicy(c) {
+		t.Fatal("policy lock unexpectedly depends on a Headscale user scan")
+	}
+	unlockPolicy()
+	if calls != 0 {
+		t.Fatalf("policy lock made %d unrelated Headscale requests", calls)
 	}
 }

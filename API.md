@@ -50,14 +50,16 @@
 
 - `200`：成功；同时要求 `code == 0`
 - `400`：请求体、用户名、网段或端口格式错误
-- `401`：缺少或无效的用户 AccessToken
+- `401`：缺少或无效的用户 AccessToken，或当前账号会话已失效
 - `403`：当前用户无权操作
 - `409`：托管策略结构不支持当前修改，或要删除的组仍被策略引用（主要出现在 policy/subnet/LAN group 接口）
 - `500`：wrapper 内部处理失败；设备、preauthkey 和 application-ports 的部分上游错误也会返回此状态
 - `502`：owner 校验、Headscale、Kubernetes 或其他上游调用失败（不同接口的映射略有差异）
+- `503`：认证依赖服务不可用，或服务尚未准备好处理当前请求（包括 GET 签发 key）
 - `504`：带策略操作超时控制的请求超过 30 秒
 - 未注册路径可能返回纯文本 `404`
 
+`503` 表示当前无法完成服务处理，不应据此清除 AccessToken 或要求重新登录；可稍后重试，持续失败时检查服务与配置。
 策略写入超时后不要直接重复提交；先 GET 当前状态，再决定是否重试。
 
 ## 2. app-service 专用接口
@@ -139,7 +141,7 @@ X-Authorization: Bearer <Olares AccessToken>
 
 无请求体、无用户名参数。服务端根据 AccessToken 确定当前用户。
 
-响应中的 `data` 透传 Headscale 结果，注册时使用 `data.preAuthKey.key`：
+注册时使用响应中的 `data.preAuthKey.key`：
 
 ```json
 {

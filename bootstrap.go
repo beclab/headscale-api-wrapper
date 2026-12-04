@@ -37,6 +37,11 @@ func registerBootstrap(router *gin.Engine) {
 
 // Do not include Headscale response bodies in errors: they can contain keys.
 func bootstrapRequest(ctx context.Context, method, path string, body, result any) error {
+	if method != http.MethodGet {
+		if err := checkIdentityWrite(ctx); err != nil {
+			return err
+		}
+	}
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).
 		SetHeaders(headers).SetBody(body).Execute(method, url+path)
 	if err != nil {

@@ -18,9 +18,20 @@ const defaultTokenVerifyURL = "http://lldap-service.os-platform:17170/auth/token
 
 type tokenClaims struct {
 	Username string `json:"username"`
+	IssuedAt int64  `json:"iat"`
 }
 
 var verifySessionToken = verifyOlaresSessionToken
+
+var errIdentityDirectoryUnavailable = errors.New("identity directory unavailable")
+var errTokenVerificationUnavailable = errors.New("token verification unavailable")
+
+func authenticationStatus(err error) int {
+	if errors.Is(err, errIdentityDirectoryUnavailable) || errors.Is(err, errTokenVerificationUnavailable) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusUnauthorized
+}
 
 // authenticatedUser returns the identity asserted by the verified Olares
 // session. X-BFL-USER is diagnostic-only; it never selects the Headscale
@@ -44,6 +55,27 @@ func authenticatedUser(r *http.Request) (string, error) {
 	if asserted := strings.TrimSpace(r.Header.Get("X-BFL-USER")); asserted != "" && asserted != username {
 		log.Printf("warning: X-BFL-USER=%q does not match token username=%q", asserted, username)
 	}
+	if identityMode == identityModeUserID {
+		return username, nil
+	}
+	d, err := loadIdentityDirectory(r.Context())
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errIdentityDirectoryUnavailable, err)
+	}
+	u, ok := d.Users[username]
+	if !ok {
+		return "", errors.New("account is absent from directory")
+	}
+	// The current verified token identifies the username and issuance time.
+	// Reject issuance at or before creation to avoid binding an old account.
+	created, err := time.Parse(time.RFC3339Nano, u.CreationDate)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid account creation time", errIdentityDirectoryUnavailable)
+	}
+	if claims.IssuedAt <= created.Unix() {
+		return "", errors.New("session predates current account; sign in again")
+	}
+	*r = *r.WithContext(context.WithValue(r.Context(), identityDirectoryKey{}, d))
 	return username, nil
 }
 
@@ -58,17 +90,22 @@ func verifyOlaresSessionToken(ctx context.Context, token string) (tokenClaims, e
 		SetBody(map[string]string{"access_token": token}).
 		Post(verifyURL)
 	if err != nil {
-		return tokenClaims{}, fmt.Errorf("verify Olares session: %w", err)
+		return tokenClaims{}, fmt.Errorf("%w: %w", errTokenVerificationUnavailable, err)
 	}
-	if resp.StatusCode() != http.StatusOK {
+	switch resp.StatusCode() {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		// LLDAP's /auth/token/verify returns 400 for invalid, expired or revoked JWTs.
 		return tokenClaims{}, fmt.Errorf("verify Olares session: status %d", resp.StatusCode())
+	default:
+		return tokenClaims{}, fmt.Errorf("%w: status %d", errTokenVerificationUnavailable, resp.StatusCode())
 	}
 	var claims tokenClaims
 	if err := json.Unmarshal(resp.Body(), &claims); err != nil {
-		return tokenClaims{}, fmt.Errorf("decode Olares verification response: %w", err)
+		return tokenClaims{}, fmt.Errorf("%w: decode response: %w", errTokenVerificationUnavailable, err)
 	}
 	if strings.TrimSpace(claims.Username) == "" {
-		return tokenClaims{}, errors.New("Olares verification response has no username")
+		return tokenClaims{}, fmt.Errorf("%w: response has no username", errTokenVerificationUnavailable)
 	}
 	return claims, nil
 }

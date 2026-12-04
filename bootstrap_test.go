@@ -16,6 +16,7 @@ import (
 )
 
 func mockBootstrapHeadscale(t *testing.T, handler http.HandlerFunc) {
+	testIdentityValidated(t)
 	t.Helper()
 	server := httptest.NewServer(handler)
 	previous := url

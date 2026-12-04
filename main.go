@@ -8,7 +8,6 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -37,21 +36,17 @@ type createPreAuthKeyRequest struct {
 	AclTags    []string `json:"aclTags,omitempty"`
 }
 
-type listUsersAPIResponse struct {
-	Users []struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	} `json:"users"`
-}
-
 type listNodesAPIResponse struct {
 	Nodes []json.RawMessage `json:"nodes"`
 }
 
 type nodeIdentity struct {
-	ID   string `json:"id"`
-	User struct {
+	ForcedTags []string `json:"forcedTags"`
+	Tags       []string `json:"tags"`
+	ID         string   `json:"id"`
+	User       struct {
 		Name string `json:"name"`
+		ID   string `json:"id"`
 	} `json:"user"`
 }
 
@@ -96,6 +91,11 @@ func init() {
 	pflag.StringVar(&host, "host", "localhost", "headscale server hostname")
 	pflag.IntVar(&port, "port", 8080, "headscale server port")
 	pflag.StringVar(&config, "config", "/etc/headscale/config.yaml", "deprecated headscale config file")
+	defaultMode := os.Getenv("HEADSCALE_IDENTITY_MODE")
+	if defaultMode == "" {
+		defaultMode = identityModeUserID
+	}
+	pflag.StringVar(&identityMode, "identity-mode", defaultMode, "Headscale identity mode: user-id or uuid")
 	pflag.Parse()
 	url = fmt.Sprintf("http://%s:%d/api/v1", host, port)
 	// url = "https://headscale.hu9443.snowinning.com/api/v1"
@@ -108,7 +108,7 @@ func requireAuthenticatedUser() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		username, err := authenticatedUser(c.Request)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, response{
+			c.AbortWithStatusJSON(authenticationStatus(err), response{
 				Code:    requestHeadscaleError,
 				Message: err.Error(),
 			})
@@ -142,6 +142,13 @@ func requireOwnedNode(c *gin.Context, nodeID string) bool {
 
 func main() {
 	log.SetFlags(log.Lshortfile | log.Ldate | log.Lmicroseconds)
+	if err := configureIdentityMode(identityMode); err != nil {
+		log.Fatal(err)
+	}
+	if os.Getenv("LLDAP_READONLY_URL") == "" {
+		log.Fatal("LLDAP_READONLY_URL is required for identity synchronization")
+	}
+
 	// Invalid configuration is fatal, but unavailable dependencies are retried
 	// in the background so user synchronization cannot block the HTTP APIs.
 	// Use Background (not NotifyContext): catching SIGTERM here would stop only
@@ -156,6 +163,7 @@ func main() {
 	{
 		router := gin.Default()
 		router.SetTrustedProxies(nil)
+		router.Use(identityWriteGuard())
 
 		router.GET(proxyPrefix+preauthkeyStr, getPreAuthKey)
 
@@ -167,9 +175,12 @@ func main() {
 	}
 
 	// gin.SetMode(gin.ReleaseMode)
-	router := gin.Default()
+	router := gin.New()
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/readyz"}}), gin.Recovery())
 	router.SetTrustedProxies(nil)
+	router.Use(identityWriteGuard())
 
+	router.GET("/readyz", identityReadiness)
 	registerBootstrap(router)
 
 	rgProxy := router.Group(proxyPrefix)
@@ -246,7 +257,7 @@ func main() {
 			return
 		}
 
-		machines, err := renameDevice(c.Request.Context(), nodeID, name)
+		machines, err := renameDevice(c.Request.Context(), nodeID, name, c.GetString(authenticatedUserContextKey))
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, response{
 				Code:    requestHeadscaleError,
@@ -260,6 +271,7 @@ func main() {
 
 	policyRouter := gin.Default()
 	policyRouter.SetTrustedProxies(nil)
+	policyRouter.Use(identityWriteGuard())
 	policyRouter.GET("/internal/policy/application-ports", getApplicationPorts)
 	policyRouter.PUT("/internal/policy/application-ports", putApplicationPorts)
 	go func() {
@@ -276,7 +288,7 @@ func main() {
 func getPreAuthKey(c *gin.Context) {
 	username, err := authenticatedUser(c.Request)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, response{Code: requestHeadscaleError, Message: err.Error()})
+		c.JSON(authenticationStatus(err), response{Code: requestHeadscaleError, Message: err.Error()})
 		return
 	}
 	available, err := verifyOlaresUserAvailable(c.Request.Context(), username)
@@ -305,41 +317,48 @@ func getPreAuthKey(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, response{Code: requestHeadscaleError, Message: err.Error()})
 		return
 	}
+	presentResponseUser(resp, "preAuthKey", username)
 	c.JSON(http.StatusOK, response{Code: 0, Message: "", Data: resp})
 	logMutation(c, "preauthkey.create", true, fmt.Sprintf("username=%q", username))
 }
 
 func resolveUserIDString(ctx context.Context, username string) (string, error) {
-	return resolveUserIDStringWithCreate(ctx, username, false)
+	if identityMode == identityModeUserID {
+		return resolveUserIDStringWithCreate(ctx, username, false)
+	}
+	d, err := directoryForContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	name, err := d.headscaleName(username)
+	if err != nil {
+		return "", err
+	}
+	users, err := listHeadscaleUsers(ctx)
+	if err != nil {
+		return "", err
+	}
+	if user, exists := users[name]; exists {
+		return user.ID, nil
+	}
+	return "", fmt.Errorf("Headscale user %q does not exist", name)
 }
 
 func resolveUserIDStringWithCreate(ctx context.Context, username string, createIfMissing bool) (string, error) {
-	var parsed listUsersAPIResponse
-	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
-		SetResult(&parsed).
-		Get(url + "/user")
+	users, err := listHeadscaleUsers(ctx)
 	if err != nil {
-		return "", restyRequestError("list users", err)
+		return "", err
 	}
-	if resp == nil || resp.StatusCode() != 200 {
-		return "", restyResponseError("list users", resp)
-	}
-	for _, u := range parsed.Users {
-		if u.Name == username {
-			s := strings.TrimSpace(u.ID)
-			if s == "" {
-				return "", fmt.Errorf("empty user id for user %q", u.Name)
-			}
-			if _, err := strconv.ParseUint(s, 10, 64); err != nil {
-				return "", fmt.Errorf("invalid user id %q for user %q: %w", u.ID, u.Name, err)
-			}
-			return s, nil
-		}
+	if user, exists := users[username]; exists {
+		return user.ID, nil
 	}
 	if !createIfMissing {
 		return "", fmt.Errorf("Headscale user %q does not exist", username)
 	}
 
+	if err := checkIdentityWrite(ctx); err != nil {
+		return "", err
+	}
 	resp, createErr := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetBody(map[string]string{"name": username}).
 		Post(url + "/user")
@@ -360,6 +379,9 @@ func resolveUserIDStringWithCreate(ctx context.Context, username string, createI
 }
 
 func createPreAuthKey(ctx context.Context, data *createPreAuthKeyRequest, urlSuffix string) (interface{}, error) {
+	if err := checkIdentityWrite(ctx); err != nil {
+		return nil, err
+	}
 	var result interface{}
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetBody(data).
@@ -389,10 +411,21 @@ func listDevices(ctx context.Context) (listNodesAPIResponse, error) {
 		return listNodesAPIResponse{}, restyResponseError("getDevices", resp)
 	}
 
+	if result.Nodes == nil {
+		return listNodesAPIResponse{}, fmt.Errorf("Headscale node response must contain a nodes array")
+	}
 	return result, nil
 }
 
 func getDevicesForUser(ctx context.Context, username string) (listNodesAPIResponse, error) {
+	var userID string
+	if identityMode == identityModeUUID {
+		var err error
+		userID, err = resolveUserIDString(ctx, username)
+		if err != nil {
+			return listNodesAPIResponse{}, err
+		}
+	}
 	result, err := listDevices(ctx)
 	if err != nil {
 		return listNodesAPIResponse{}, err
@@ -404,7 +437,47 @@ func getDevicesForUser(ctx context.Context, username string) (listNodesAPIRespon
 		if err := json.Unmarshal(rawNode, &node); err != nil {
 			return listNodesAPIResponse{}, fmt.Errorf("decode node identity failed: %w", err)
 		}
-		if node.User.Name == username {
+		if identityMode == identityModeUserID {
+			if node.User.Name == username {
+				filtered = append(filtered, rawNode)
+			}
+			continue
+		}
+		if node.User.ID == userID && len(node.ForcedTags) == 0 && len(node.Tags) == 0 {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(rawNode, &fields); err != nil {
+				return listNodesAPIResponse{}, err
+			}
+			var owner map[string]json.RawMessage
+			if err := json.Unmarshal(fields["user"], &owner); err != nil {
+				return listNodesAPIResponse{}, err
+			}
+			owner["name"], _ = json.Marshal(username)
+			fields["user"], _ = json.Marshal(owner)
+			if rawKey, exists := fields["preAuthKey"]; exists {
+				var key map[string]json.RawMessage
+				if err := json.Unmarshal(rawKey, &key); err != nil {
+					return listNodesAPIResponse{}, err
+				}
+				if key != nil {
+					keyOwner := map[string]json.RawMessage{}
+					if rawOwner, exists := key["user"]; exists {
+						if err := json.Unmarshal(rawOwner, &keyOwner); err != nil {
+							return listNodesAPIResponse{}, err
+						}
+					}
+					if keyOwner == nil {
+						keyOwner = map[string]json.RawMessage{}
+					}
+					keyOwner["name"], _ = json.Marshal(username)
+					key["user"], _ = json.Marshal(keyOwner)
+					fields["preAuthKey"], _ = json.Marshal(key)
+				}
+			}
+			rawNode, err = json.Marshal(fields)
+			if err != nil {
+				return listNodesAPIResponse{}, err
+			}
 			filtered = append(filtered, rawNode)
 		}
 	}
@@ -414,6 +487,14 @@ func getDevicesForUser(ctx context.Context, username string) (listNodesAPIRespon
 }
 
 func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
+	var userID string
+	if identityMode == identityModeUUID {
+		var err error
+		userID, err = resolveUserIDString(ctx, username)
+		if err != nil {
+			return false, err
+		}
+	}
 	result, err := listDevices(ctx)
 	if err != nil {
 		return false, err
@@ -425,7 +506,10 @@ func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
 			return false, fmt.Errorf("decode node identity failed: %w", err)
 		}
 		if node.ID == nodeID {
-			return node.User.Name == username, nil
+			if identityMode == identityModeUserID {
+				return node.User.Name == username, nil
+			}
+			return node.User.ID == userID && len(node.ForcedTags) == 0 && len(node.Tags) == 0, nil
 		}
 	}
 
@@ -433,6 +517,9 @@ func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
 }
 
 func removeDevice(ctx context.Context, nodeID string) (interface{}, error) {
+	if err := checkIdentityWrite(ctx); err != nil {
+		return nil, err
+	}
 	var result interface{}
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetResult(&result).
@@ -448,7 +535,10 @@ func removeDevice(ctx context.Context, nodeID string) (interface{}, error) {
 	return result, nil
 }
 
-func renameDevice(ctx context.Context, nodeID, name string) (interface{}, error) {
+func renameDevice(ctx context.Context, nodeID, name, username string) (interface{}, error) {
+	if err := checkIdentityWrite(ctx); err != nil {
+		return nil, err
+	}
 	var result interface{}
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetResult(&result).
@@ -461,5 +551,6 @@ func renameDevice(ctx context.Context, nodeID, name string) (interface{}, error)
 		return nil, restyResponseError("renameDevice", resp)
 	}
 
+	presentResponseUser(result, "node", username)
 	return result, nil
 }
