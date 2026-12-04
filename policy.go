@@ -209,7 +209,7 @@ func readApplicationPorts(ctx context.Context) (applicationPortsState, error) {
 	}, nil
 }
 
-func getHeadscalePolicy(ctx context.Context) (headscalePolicyResponse, error) {
+func getRawHeadscalePolicy(ctx context.Context) (headscalePolicyResponse, error) {
 	var result headscalePolicyResponse
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).
 		SetHeaders(headers).
@@ -227,7 +227,10 @@ func getHeadscalePolicy(ctx context.Context) (headscalePolicyResponse, error) {
 	return result, nil
 }
 
-func setHeadscalePolicy(ctx context.Context, policy string) error {
+func setRawHeadscalePolicy(ctx context.Context, policy string) error {
+	if err := checkIdentityWrite(ctx); err != nil {
+		return err
+	}
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).
 		SetHeaders(headers).
 		SetBody(map[string]string{"policy": policy}).

@@ -26,6 +26,7 @@ type policyTestBackend struct {
 }
 
 func newPolicyTestBackend(t *testing.T, policy string, users ...string) *policyTestBackend {
+	testIdentityValidated(t)
 	t.Helper()
 	b := &policyTestBackend{policy: policy, users: make(map[string]string)}
 	for i, name := range users {
@@ -83,9 +84,27 @@ func newPolicyTestBackend(t *testing.T, policy string, users ...string) *policyT
 	return b
 }
 
+// Business API fixtures keep usernames; the simulated Headscale stores UUID identities.
+func newUUIDPolicyTestBackend(t *testing.T, policy string, users ...string) *policyTestBackend {
+	t.Helper()
+	testDirectory(t)
+	policy = strings.NewReplacer("alice@", "u-"+aliceUUID+"@", "bob@", "u-"+bobUUID+"@").Replace(policy)
+	for i, name := range users {
+		switch name {
+		case "alice":
+			users[i] = "u-" + aliceUUID
+		case "bob":
+			users[i] = "u-" + bobUUID
+		default:
+			t.Fatalf("missing UUID fixture for %q", name)
+		}
+	}
+	return newPolicyTestBackend(t, policy, users...)
+}
+
 func TestApplicationPortsHTTPReplacementAndIdempotency(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	backend := newPolicyTestBackend(t, `{"groups":{},"acls":[
+	backend := newUUIDPolicyTestBackend(t, `{"groups":{},"acls":[
 {"action":"accept","src":["autogroup:member"],"proto":"tcp","dst":["tag:olares:443"]},
 {"action":"accept","src":["alice@"],"proto":"tcp","dst":["tag:olares:445"]}
 ]}`, "alice")
@@ -126,7 +145,7 @@ func TestApplicationPortsHTTPReplacementAndIdempotency(t *testing.T) {
 
 func TestSubnetRouteHTTPReplacementRemovesOldManagedRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	backend := newPolicyTestBackend(t, `{"groups":{},"acls":[],"autoApprovers":{"routes":{"10.255.255.254/32":["tag:olares"],"192.168.31.0/24":["tag:olares"],"192.168.99.0/24":["tag:other"]}}}`)
+	backend := newUUIDPolicyTestBackend(t, `{"groups":{},"acls":[],"autoApprovers":{"routes":{"10.255.255.254/32":["tag:olares"],"192.168.31.0/24":["tag:olares"],"192.168.99.0/24":["tag:other"]}}}`)
 	routeFile := filepath.Join(t.TempDir(), "subnet-routes")
 	t.Setenv("SUBNET_ROUTES_FILE", routeFile)
 	t.Setenv("OLARES_CLUSTER_CIDRS", "10.233.0.0/16")
@@ -158,7 +177,7 @@ func TestSubnetRouteHTTPReplacementRemovesOldManagedRoutes(t *testing.T) {
 
 func TestLANGroupHTTPCreateListAndDelete(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	backend := newPolicyTestBackend(t, `{"groups":{},"acls":[]}`, "alice")
+	backend := newUUIDPolicyTestBackend(t, `{"groups":{},"acls":[]}`, "alice")
 	oldLookup := lookupOlaresUser
 	lookupOlaresUser = func(_ context.Context, username string) (bool, error) { return username == "alice", nil }
 	t.Cleanup(func() { lookupOlaresUser = oldLookup })

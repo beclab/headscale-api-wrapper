@@ -97,3 +97,79 @@ client DNS updates without reconnecting. Event-triggered loading must be proved
 by Headscale's `trigger=fsnotify` log and expected content hash, not masked by
 polling. Also exercise watcher closure and `trigger=poll` recovery. Local tests
 do not establish kubelet projection latency or client propagation.
+
+## Instance identity mode
+
+One binary supports `--identity-mode=user-id|uuid` (or `HEADSCALE_IDENTITY_MODE`).
+An omitted setting defaults to `user-id`. Existing instances keep usernames;
+new shared installations explicitly use UUID names (`u-<lldap-uuid>`).
+The Olares chart stores the mode alongside the PostgreSQL password in the
+existing Secret. No database inspection, migration command or journal is used.
+`LLDAP_READONLY_URL` is required for synchronization in both modes.
+
+Startup uses the original SDK `Init` to fetch the full directory and establish
+the baseline before starting NATS. It validates the configured identity mode
+against Headscale before any writes. The initial gate blocks identity writes;
+a confirmed startup conflict also makes `GET /readyz` return 503. Once startup
+validation passes, ordinary request/sync errors do not close the global gate.
+Each request still authenticates independently. UUID sessions validate token
+issuance against the current account creation time; user-ID sessions keep
+legacy behavior. Runtime manual database identity changes are outside this scope.
+
+UUID directory fetch/parse/validation failures, including an invalid account
+creation timestamp, return 503 from authentication middleware and the preauthkey
+endpoint. Invalid sessions, absent accounts and tokens issued at or before account
+creation return 401. In both modes, token-verification transport failures,
+unexpected HTTP statuses (including 5xx), malformed JSON and missing usernames
+return 503. Verification rejection (400 in the current LLDAP API, or 401/403)
+returns 401. This changes error classification without adding calls or retries.
+Successful key creation and device renaming fill the response owner name from the
+already authenticated/authorized username, without another directory lookup or a
+new display-name conversion error. Other response fields and numeric IDs remain.
+`/readyz` is excluded from access logs; panic recovery remains enabled.
+
+NATS uses the original `OnChanges` / `applyChanges` incremental path. The callback
+already carries user IDs and UUIDs, including removed users' old UUIDs, so the
+wrapper does not query LLDAP again. Additions/updates run before removals, as in
+the original flow; a UUID replacement creates the new identity and revokes the
+old one without transferring devices or policy. Both halves are attempted and
+errors are returned to the SDK for its existing retry behavior. No directory
+cache or independent timer is added. Without NATS, the original periodic full
+reconcile remains; it and startup attempt cleanup then creation independently.
+Startup reconciliation errors keep the existing full-reconcile retry loop active
+before either driver starts. Logs call this "initial reconciliation incomplete";
+cleanup is not abandoned merely to start incremental consumption.
+
+Revocation removes policy references, nodes and then the user. Audit logs retain
+known usernames, UUIDs and numeric IDs; unknown usernames after restart are
+explicit, and no node deletion counter is maintained. UUID policy conversion
+stays strict: reads/updates may fail until stale references are removed.
+
+Policy reads and conversions reuse the directory pinned to the request. An actual
+UUID policy write still fetches one additional directory snapshot and compares
+the entire username-to-UUID-name mapping before submitting to Headscale. Unrelated
+account changes can therefore reject the write for retry. The discussed removal
+of this check is not implemented, and the check is not a cross-service transaction.
+There is no cross-request directory cache: UUID authentication fetches the full
+directory once per request; response owner-name presentation adds no fetch.
+
+Malformed UUID directory accounts are still rejected rather than quarantined.
+They can prevent initial validation (writes blocked, readiness remains 200) or
+make an incremental batch keep failing, affecting other users' synchronization.
+A missing UUID cannot safely identify which old Headscale identity to preserve;
+there is no automatic skip-and-sweep behavior for this case.
+
+The SDK used by builds is `third_party/lldap-clients-go`, unchanged by this work.
+Its timer starts after consumer setup; there is no independent fallback while
+setup/restart is blocked. UUID/creation-time-only changes are ignored by the SDK
+diff. A missed same-name recreation is not guaranteed to be repaired by later
+events or the timer; restart performs a full reconciliation. No custom SDK
+callbacks or historical identity database are introduced.
+
+The prior UUID migration implementation is archived on
+`archive/headscale-uuid-migration-20261204` (commit `e1e973a3f8b3c97869c5d4b600f923865ea0f1d2`).
+Do not run that migration concurrently with this service. It is not included in
+this runtime or required to upgrade a user-ID instance.
+
+Image publishing uses the existing `.github/workflows/release-docker.yml`.
+The dedicated `dailybuild-uuid.yml` experiment workflow has been removed.

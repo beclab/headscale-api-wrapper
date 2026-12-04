@@ -11,6 +11,7 @@ import (
 )
 
 func TestResolveUserIDStringWithCreateConcurrentCreate(t *testing.T) {
+	testIdentityValidated(t)
 	var stateMu sync.Mutex
 	created := false
 	successfulCreates := 0
@@ -88,7 +89,9 @@ func TestResolveUserIDStringWithCreateConcurrentCreate(t *testing.T) {
 }
 
 func TestResolveUserIDStringDoesNotCreate(t *testing.T) {
+	testDirectory(t)
 	created := false
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/user" {
 			http.NotFound(w, r)
@@ -96,6 +99,7 @@ func TestResolveUserIDStringDoesNotCreate(t *testing.T) {
 		}
 		switch r.Method {
 		case http.MethodGet:
+			reads++
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"users":[]}`))
 		case http.MethodPost:
@@ -118,5 +122,29 @@ func TestResolveUserIDStringDoesNotCreate(t *testing.T) {
 	}
 	if created {
 		t.Fatal("ordinary user lookup created a Headscale user")
+	}
+	if reads != 1 {
+		t.Fatalf("UUID lookup repeated full user query: %d", reads)
+	}
+}
+
+func TestUserLookupFailureKeepsStartupGateOpen(t *testing.T) {
+	for _, mode := range []string{identityModeUserID, identityModeUUID} {
+		t.Run(mode, func(t *testing.T) {
+			testIdentityMode(t, mode)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			oldURL := url
+			url = server.URL
+			defer func() { url = oldURL }()
+			if _, err := resolveUserIDStringWithCreate(context.Background(), "alice", false); err == nil {
+				t.Fatal("accepted failed user lookup")
+			}
+			if identityState.Load() != identityValidated {
+				t.Fatal("user-list failure closed the startup gate")
+			}
+		})
 	}
 }

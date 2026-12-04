@@ -39,6 +39,9 @@ type userSyncConfig struct {
 type headscaleUserSource struct {
 	cfg userSyncConfig
 	mu  sync.Mutex
+	// Observed Headscale UUID name -> username, guarded by mu. Audit only;
+	// not persisted, so a stale identity first seen after restart is unknown.
+	auditNames map[string]string
 }
 
 type headscaleUser struct {
@@ -92,7 +95,7 @@ func (s *headscaleUserSource) startWithRetry(ctx context.Context) {
 		if err := s.Start(ctx); err == nil {
 			return
 		} else if ctx.Err() == nil {
-			log.Printf("Headscale user sync initialization failed: %v; retrying in %s", err, s.cfg.interval)
+			log.Printf("Headscale user sync initial reconciliation incomplete: %v; retrying in %s", err, s.cfg.interval)
 		} else {
 			return
 		}
@@ -103,20 +106,14 @@ func (s *headscaleUserSource) startWithRetry(ctx context.Context) {
 	}
 }
 
-// Start mirrors Router's LldapSource.Start. Init returns the complete initial
-// directory as UsersAdded and establishes the SDK baseline used by Run. The
-// initial load is a full reconcile (creates + sweep). After that, the NATS
-// path applies SDK diffs like Router's applyChanges; the no-NATS path keeps
-// doing full snapshot reconciles.
+// Start uses Init to fetch the full directory and establish the SDK baseline.
+// The startup sweep also removes identities deleted while the wrapper was down.
 func (s *headscaleUserSource) Start(ctx context.Context) error {
 	lldap := client.New(client.Config{BaseURL: s.cfg.readonlyURL})
 	changes, err := lldap.Init(ctx, nil, nil)
 	if err != nil {
 		return fmt.Errorf("initial LLDAP snapshot: %w", err)
 	}
-	// Empty baseline → the whole directory arrives as UsersAdded. Full
-	// reconcile also sweeps Headscale users that vanished while we were down
-	// (Init cannot surface those as UsersRemoved).
 	if err := s.reconcileSnapshot(ctx, changes.UsersAdded); err != nil {
 		return fmt.Errorf("reconcile initial LLDAP users: %w", err)
 	}
@@ -130,9 +127,8 @@ func (s *headscaleUserSource) Start(ctx context.Context) error {
 	return nil
 }
 
-// startNATSDriver mirrors Router: NATS messages are triggers only; the SDK
-// diffs snapshots and delivers Changes to OnChanges. Membership events are
-// ignored — Headscale sync only cares about user existence.
+// Keep the original SDK diff path; callbacks do not fetch another directory.
+// Membership events are ignored: Headscale only projects user identities.
 func (s *headscaleUserSource) startNATSDriver(ctx context.Context, lldap *client.Client) {
 	opts := client.Options{
 		NATSURL:        s.cfg.natsURL,
@@ -199,128 +195,95 @@ func (s *headscaleUserSource) startResyncDriver(ctx context.Context, lldap *clie
 	}()
 }
 
-// applyChanges mirrors Router's LldapSource.applyChanges: apply one SDK diff
-// idempotently. Returns the first error so client.Run keeps its baseline and
-// re-delivers the same diff on the next reconcile.
+// applyChanges keeps the original create/update-then-remove flow. Errors from
+// either half are returned so the SDK retains its baseline and retries the batch.
 func (s *headscaleUserSource) applyChanges(ctx context.Context, ch client.Changes) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	var firstErr error
-	note := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
+	if err := checkIdentityWrite(ctx); err != nil {
+		return err
 	}
-
-	needEnsure := len(ch.UsersAdded) > 0 || len(ch.UsersUpdated) > 0
-	needRemove := len(ch.UsersRemoved) > 0
-	if !needEnsure && !needRemove {
+	if len(ch.UsersAdded)+len(ch.UsersUpdated)+len(ch.UsersRemoved) == 0 {
 		return nil
 	}
-
 	current, err := listHeadscaleUsers(ctx)
 	if err != nil {
 		return err
 	}
-
-	for _, u := range ch.UsersAdded {
-		note(s.ensureOneUser(ctx, u.ID, current))
+	var desired []client.User
+	var removed []string
+	appendUser := func(user client.User, removing bool) error {
+		name, ok, err := s.syncedUserName(user)
+		if err != nil || !ok {
+			return err
+		}
+		if identityMode == identityModeUUID {
+			if s.auditNames == nil {
+				s.auditNames = map[string]string{}
+			}
+			s.auditNames[name] = user.ID
+		}
+		if removing {
+			removed = append(removed, name)
+		} else {
+			desired = append(desired, client.User{ID: name})
+		}
+		return nil
 	}
-	for _, up := range ch.UsersUpdated {
-		note(s.ensureOneUser(ctx, up.New.ID, current))
+	// Validate the affected identities before issuing any writes. The callback
+	// already contains the old UUID needed for deletion; no directory lookup.
+	for _, user := range ch.UsersAdded {
+		if err := appendUser(user, false); err != nil {
+			return err
+		}
 	}
-	// MembersAdded/Removed are intentionally ignored: Headscale has no role
-	// projection from lldap_admin membership.
-
-	removed := make([]string, 0, len(ch.UsersRemoved))
-	for _, u := range ch.UsersRemoved {
-		name := strings.TrimSpace(u.ID)
-		if name == "" || name == lldapBootstrapAdmin {
+	for _, update := range ch.UsersUpdated {
+		if err := appendUser(update.New, false); err != nil {
+			return err
+		}
+		if identityMode == identityModeUUID && update.Old.UUID != update.New.UUID {
+			if err := appendUser(update.Old, true); err != nil {
+				return err
+			}
+		}
+	}
+	for _, user := range ch.UsersRemoved {
+		if identityMode == identityModeUserID {
+			// Preserve legacy deletion even for names we would not create today.
+			if name := strings.TrimSpace(user.ID); name != "" && name != lldapBootstrapAdmin {
+				removed = append(removed, name)
+			}
 			continue
 		}
-		removed = append(removed, name)
+		if err := appendUser(user, true); err != nil {
+			return err
+		}
 	}
-	if len(removed) > 0 {
-		note(s.removeUsersFromCurrent(ctx, removed, current))
-	}
-	return firstErr
+	createErr := s.ensureUsers(ctx, desired, current)
+	cleanupErr := s.removeUsersFromCurrent(ctx, removed, current)
+	return errors.Join(createErr, cleanupErr)
 }
 
-func (s *headscaleUserSource) ensureOneUser(ctx context.Context, id string, current map[string]headscaleUser) error {
-	name, ok, err := s.syncedName(id)
-	if err != nil {
-		return err
+// syncedUserName is the only mode-dependent mapping in the incremental path.
+func (s *headscaleUserSource) syncedUserName(user client.User) (string, bool, error) {
+	if identityMode == identityModeUserID || user.ID == lldapBootstrapAdmin {
+		return s.syncedName(user.ID)
 	}
-	if !ok {
-		return nil
+	if user.ID == "" || user.ID != strings.TrimSpace(user.ID) || user.ID != strings.ToLower(user.ID) {
+		return "", false, errors.New("invalid directory account name")
 	}
-	if _, exists := current[name]; exists {
-		return nil
+	if err := validatePolicyUsername(user.ID); err != nil {
+		return "", false, err
 	}
-	uid, err := resolveUserIDStringWithCreate(ctx, name, true)
-	if err != nil {
-		return err
-	}
-	current[name] = headscaleUser{ID: uid, Name: name}
-	log.Printf("Headscale user sync created user: name=%q", name)
-	return nil
+	name, err := uuidUserName(user.UUID)
+	return name, err == nil, err
 }
 
-// reconcileSnapshot is the full-set path used for Init and the no-NATS ticker
-// (same role as Router's reconcileFromSnapshot / startup sweep).
+// reconcileSnapshot is the full-set path for startup and the no-NATS ticker.
 func (s *headscaleUserSource) reconcileSnapshot(ctx context.Context, users []client.User) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	desiredUsers, desired, err := s.validateSnapshot(users)
-	if err != nil {
-		return err
-	}
-	current, err := listHeadscaleUsers(ctx)
-	if err != nil {
-		return err
-	}
-	if err := s.ensureUsers(ctx, desiredUsers, current); err != nil {
-		return err
-	}
-	removed := make([]string, 0)
-	for name := range current {
-		if name == lldapBootstrapAdmin {
-			continue
-		}
-		if _, exists := desired[name]; exists {
-			continue
-		}
-		removed = append(removed, name)
-	}
-	return s.removeUsersFromCurrent(ctx, removed, current)
-}
-
-func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.User, current map[string]headscaleUser) error {
-	created := 0
-	for _, user := range users {
-		name, ok, err := s.syncedName(user.ID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			continue
-		}
-		if _, exists := current[name]; exists {
-			continue
-		}
-		id, err := resolveUserIDStringWithCreate(ctx, name, true)
-		if err != nil {
-			return err
-		}
-		current[name] = headscaleUser{ID: id, Name: name}
-		created++
-	}
-	if created > 0 {
-		log.Printf("Headscale user sync created users: count=%d", created)
-	}
-	return nil
+	return s.reconcileIdentitySnapshot(ctx, users)
 }
 
 func (s *headscaleUserSource) removeUsersFromCurrent(ctx context.Context, names []string, current map[string]headscaleUser) error {
@@ -343,20 +306,45 @@ func (s *headscaleUserSource) removeUsersFromCurrent(ctx context.Context, names 
 	case <-operationCtx.Done():
 		return fmt.Errorf("wait for policy operation lock: %w", operationCtx.Err())
 	}
+	for _, name := range stale {
+		s.logIdentityRevocation(current[name], "policy", "started")
+	}
 	if err := removeUsersFromPolicy(operationCtx, stale); err != nil {
+		for _, name := range stale {
+			s.logIdentityRevocation(current[name], "policy", "interrupted")
+		}
 		return err
 	}
-	deletedNodes, err := removeNodesOwnedByUsers(operationCtx, stale)
+	err := removeNodesOwnedByUsers(operationCtx, stale)
 	if err != nil {
+		for _, name := range stale {
+			s.logIdentityRevocation(current[name], "nodes", "interrupted")
+		}
 		return err
 	}
 	for _, name := range stale {
+		s.logIdentityRevocation(current[name], "nodes", "complete")
+	}
+	for _, name := range stale {
 		if err := deleteHeadscaleUser(operationCtx, current[name].ID); err != nil {
+			s.logIdentityRevocation(current[name], "user", "interrupted")
 			return fmt.Errorf("delete synchronized user %q: %w", name, err)
 		}
+		s.logIdentityRevocation(current[name], "user", "complete")
+		delete(s.auditNames, name)
 	}
-	log.Printf("Headscale user sync deleted users: users=%d nodes=%d", len(stale), deletedNodes)
 	return nil
+}
+
+func (s *headscaleUserSource) logIdentityRevocation(user headscaleUser, stage, status string) {
+	username, known := s.auditNames[user.Name]
+	uuid := ""
+	if identityMode == identityModeUserID {
+		username, known = user.Name, true
+	} else {
+		uuid = strings.TrimPrefix(user.Name, "u-")
+	}
+	log.Printf("Headscale identity revocation: reason=absent_from_directory stage=%s status=%s username=%q username_known=%t uuid=%q user_id=%q", stage, status, username, known, uuid, user.ID)
 }
 
 func (s *headscaleUserSource) syncedName(id string) (string, bool, error) {
@@ -420,6 +408,38 @@ func (s *headscaleUserSource) validateSnapshot(users []client.User) ([]client.Us
 	return filtered, desired, nil
 }
 
+func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.User, current map[string]headscaleUser) error {
+	created := 0
+	var errs []error
+	for _, user := range users {
+		if err := checkIdentityWrite(ctx); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		name, ok, err := s.syncedName(user.ID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if _, exists := current[name]; exists {
+			continue
+		}
+		id, err := resolveUserIDStringWithCreate(ctx, name, true)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		current[name] = headscaleUser{ID: id, Name: name}
+		created++
+	}
+	if created > 0 {
+		log.Printf("Headscale user sync created users: count=%d", created)
+	}
+	return errors.Join(errs...)
+}
+
 func listHeadscaleUsers(ctx context.Context) (map[string]headscaleUser, error) {
 	var result struct {
 		Users []headscaleUser `json:"users"`
@@ -432,14 +452,29 @@ func listHeadscaleUsers(ctx context.Context) (map[string]headscaleUser, error) {
 	if resp == nil || resp.StatusCode() != http.StatusOK {
 		return nil, restyResponseError("list users for synchronization", resp)
 	}
+	if result.Users == nil {
+		return nil, errors.New("Headscale user response must contain a users array")
+	}
 	users := make(map[string]headscaleUser, len(result.Users))
+	ids := make(map[uint64]bool, len(result.Users))
 	for _, user := range result.Users {
+		id, err := strconv.ParseUint(user.ID, 10, 64)
+		if err != nil || id == 0 || user.Name == "" {
+			return nil, errors.New("invalid Headscale user identity")
+		}
+		if _, exists := users[user.Name]; exists || ids[id] {
+			return nil, errors.New("duplicate Headscale user identity")
+		}
+		ids[id] = true
 		users[user.Name] = user
 	}
 	return users, nil
 }
 
 func deleteHeadscaleUser(ctx context.Context, id string) error {
+	if err := checkIdentityWrite(ctx); err != nil {
+		return err
+	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return errors.New("refusing to delete a Headscale user with an empty id")
@@ -458,20 +493,20 @@ func deleteHeadscaleUser(ctx context.Context, id string) error {
 	return nil
 }
 
-func removeNodesOwnedByUsers(ctx context.Context, users []string) (int, error) {
+func removeNodesOwnedByUsers(ctx context.Context, users []string) error {
 	targets := make(map[string]struct{}, len(users))
 	for _, user := range users {
 		targets[user] = struct{}{}
 	}
 	nodes, err := listDevices(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("list nodes for synchronized-user removal: %w", err)
+		return fmt.Errorf("list nodes for synchronized-user removal: %w", err)
 	}
 	ids := make([]string, 0)
 	for _, raw := range nodes.Nodes {
 		var node nodeIdentity
 		if err := json.Unmarshal(raw, &node); err != nil {
-			return 0, fmt.Errorf("decode node for synchronized-user removal: %w", err)
+			return fmt.Errorf("decode node for synchronized-user removal: %w", err)
 		}
 		if _, remove := targets[node.User.Name]; remove {
 			ids = append(ids, node.ID)
@@ -480,14 +515,14 @@ func removeNodesOwnedByUsers(ctx context.Context, users []string) (int, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		if _, err := removeDevice(ctx, id); err != nil {
-			return 0, fmt.Errorf("delete node %q for removed synchronized user: %w", id, err)
+			return fmt.Errorf("delete node %q for removed synchronized user: %w", id, err)
 		}
 	}
-	return len(ids), nil
+	return nil
 }
 
 func removeUsersFromPolicy(ctx context.Context, users []string) error {
-	policy, err := getHeadscalePolicy(ctx)
+	policy, err := getRawHeadscalePolicy(ctx)
 	if err != nil {
 		return err
 	}
@@ -506,7 +541,7 @@ func removeUsersFromPolicy(ctx context.Context, users []string) error {
 	if err != nil {
 		return err
 	}
-	return setHeadscalePolicy(ctx, string(encoded))
+	return setRawHeadscalePolicy(ctx, string(encoded))
 }
 
 func (p *policyDocument) removeUserReferences(username string) bool {

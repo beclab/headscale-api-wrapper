@@ -25,6 +25,16 @@ func lockPolicy(c *gin.Context) bool {
 	select {
 	case policyUpdateMu <- struct{}{}:
 		if ctx.Err() == nil {
+			if identityMode == identityModeUserID {
+				return true
+			}
+			d, err := directoryForContext(ctx)
+			if err != nil {
+				unlockPolicy()
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, response{Code: requestHeadscaleError, Message: err.Error()})
+				return false
+			}
+			c.Request = c.Request.WithContext(context.WithValue(ctx, identityDirectoryKey{}, d))
 			return true
 		}
 		unlockPolicy()

@@ -10,15 +10,18 @@ import (
 )
 
 func TestDeviceHelpersFilterOwnershipAndUseRESTPaths(t *testing.T) {
+	testDirectory(t)
 	nodes := []map[string]any{
-		{"id": "1", "name": "alice-laptop", "user": map[string]string{"name": "alice"}},
-		{"id": "2", "name": "bob-laptop", "user": map[string]string{"name": "bob"}},
+		{"id": "1", "name": "alice-laptop", "user": map[string]string{"id": "41", "name": "u-" + aliceUUID}},
+		{"id": "2", "name": "bob-laptop", "user": map[string]string{"id": "42", "name": "u-" + bobUUID}},
 	}
 	deleted := ""
 	renamed := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/user" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]any{"users": []headscaleUser{{ID: "41", Name: "u-" + aliceUUID}, {ID: "42", Name: "u-" + bobUUID}}})
 		case r.URL.Path == "/node" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{"nodes": nodes})
 		case strings.HasPrefix(r.URL.Path, "/node/") && r.Method == http.MethodDelete:
@@ -26,7 +29,7 @@ func TestDeviceHelpersFilterOwnershipAndUseRESTPaths(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": deleted})
 		case strings.HasPrefix(r.URL.Path, "/node/") && r.Method == http.MethodPost:
 			renamed = r.URL.EscapedPath()
-			_ = json.NewEncoder(w).Encode(map[string]any{"renamed": renamed})
+			_ = json.NewEncoder(w).Encode(map[string]any{"node": map[string]any{"id": "1", "name": "alice mac", "future": "keep", "user": map[string]string{"id": "41"}}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -50,8 +53,16 @@ func TestDeviceHelpersFilterOwnershipAndUseRESTPaths(t *testing.T) {
 		t.Fatalf("foreign ownership=%t err=%v", owns, err)
 	}
 
-	if _, err := renameDevice(ctx, "1", "alice mac"); err != nil {
+	// Ownership is known before the mutation; response presentation needs no directory.
+	t.Setenv("LLDAP_READONLY_URL", "http://127.0.0.1:1")
+	result, err := renameDevice(ctx, "1", "alice mac", "alice")
+	if err != nil {
 		t.Fatal(err)
+	}
+	node := result.(map[string]interface{})["node"].(map[string]interface{})
+	owner := node["user"].(map[string]interface{})
+	if owner["name"] != "alice" || owner["id"] != "41" || node["id"] != "1" || node["name"] != "alice mac" || node["future"] != "keep" {
+		t.Fatalf("changed rename response contract: %#v", result)
 	}
 	if renamed != "/node/1/rename/alice%20mac" {
 		t.Fatalf("rename path=%q", renamed)
