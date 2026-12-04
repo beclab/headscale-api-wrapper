@@ -454,6 +454,26 @@ func getDevicesForUser(ctx context.Context, username string) (listNodesAPIRespon
 			}
 			owner["name"], _ = json.Marshal(username)
 			fields["user"], _ = json.Marshal(owner)
+			if rawKey, exists := fields["preAuthKey"]; exists {
+				var key map[string]json.RawMessage
+				if err := json.Unmarshal(rawKey, &key); err != nil {
+					return listNodesAPIResponse{}, err
+				}
+				if key != nil {
+					keyOwner := map[string]json.RawMessage{}
+					if rawOwner, exists := key["user"]; exists {
+						if err := json.Unmarshal(rawOwner, &keyOwner); err != nil {
+							return listNodesAPIResponse{}, err
+						}
+					}
+					if keyOwner == nil {
+						keyOwner = map[string]json.RawMessage{}
+					}
+					keyOwner["name"], _ = json.Marshal(username)
+					key["user"], _ = json.Marshal(keyOwner)
+					fields["preAuthKey"], _ = json.Marshal(key)
+				}
+			}
 			rawNode, err = json.Marshal(fields)
 			if err != nil {
 				return listNodesAPIResponse{}, err

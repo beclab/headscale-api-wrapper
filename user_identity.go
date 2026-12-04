@@ -347,4 +347,7 @@ func presentResponseUser(result interface{}, field, username string) {
 		object["user"] = owner
 	}
 	owner["name"] = username
+	if field == "node" {
+		presentResponseUser(object, "preAuthKey", username)
+	}
 }
