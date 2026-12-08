@@ -226,7 +226,7 @@ func (s *headscaleUserSource) applyChanges(ctx context.Context, ch client.Change
 		if removing {
 			removed = append(removed, name)
 		} else {
-			desired = append(desired, client.User{ID: name})
+			desired = append(desired, user)
 		}
 		return nil
 	}
@@ -415,7 +415,7 @@ func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.Us
 		if err := checkIdentityWrite(ctx); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		name, ok, err := s.syncedName(user.ID)
+		name, ok, err := s.syncedUserName(user)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -426,7 +426,7 @@ func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.Us
 		if _, exists := current[name]; exists {
 			continue
 		}
-		id, err := resolveUserIDStringWithCreate(ctx, name, true)
+		id, err := resolveUserIDStringWithCreate(ctx, name, true, user.ID)
 		if err != nil {
 			errs = append(errs, err)
 			continue
