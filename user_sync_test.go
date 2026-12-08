@@ -1038,3 +1038,84 @@ func TestIncrementalInvalidUUIDDoesNotPartiallyWrite(t *testing.T) {
 		t.Fatalf("invalid batch changed data or global gate: %v %v", err, b.writes)
 	}
 }
+
+// A legacy server needs only list/create: any metadata update, rename or device
+// operation fails this test, including when an existing display name is empty.
+func TestUserDisplayNameOnlyOnCreate(t *testing.T) {
+	for _, mode := range []string{identityModeUUID, identityModeUserID} {
+		for _, incremental := range []bool{false, true} {
+			for _, existing := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/incremental=%t/existing=%t", mode, incremental, existing), func(t *testing.T) {
+					testIdentityMode(t, mode)
+					identityValidationResult(nil)
+					name := "alice"
+					if mode == identityModeUUID {
+						name = "u-" + aliceUUID
+					}
+					var stored map[string]string
+					if existing {
+						stored = map[string]string{"id": "42", "name": name, "displayName": ""}
+					}
+					creates := 0
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/user":
+							users := []map[string]string{}
+							if stored != nil {
+								users = append(users, stored)
+							}
+							json.NewEncoder(w).Encode(map[string]any{"users": users})
+						case r.Method == http.MethodPost && r.URL.Path == "/user":
+							creates++
+							var body map[string]string
+							if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+								t.Error(err)
+							}
+							if len(body) != 2 || body["name"] != name || body["displayName"] != "alice" {
+								t.Errorf("unexpected create body: %v", body)
+							}
+							stored = map[string]string{"id": "42", "name": body["name"], "displayName": body["displayName"]}
+							w.WriteHeader(http.StatusCreated)
+						default:
+							t.Errorf("unexpected metadata/identity/device operation: %s %s", r.Method, r.URL.Path)
+							w.WriteHeader(http.StatusNotFound)
+						}
+					}))
+					defer server.Close()
+					oldURL := url
+					url = server.URL
+					defer func() { url = oldURL }()
+					user := client.User{ID: "alice", UUID: aliceUUID, DisplayName: "Alice Nickname"}
+					source := &headscaleUserSource{}
+					sync := func(updated bool) error {
+						if incremental {
+							changes := client.Changes{UsersAdded: []client.User{user}}
+							if updated {
+								changes = client.Changes{UsersUpdated: []client.UserUpdate{{Old: user, New: user}}}
+							}
+							return source.applyChanges(context.Background(), changes)
+						}
+						return source.reconcileSnapshot(context.Background(), []client.User{{ID: "admin"}, user})
+					}
+					if err := sync(false); err != nil {
+						t.Fatal(err)
+					}
+					if err := sync(true); err != nil {
+						t.Fatal(err)
+					}
+					wantDisplayName := "alice"
+					if existing {
+						wantDisplayName = ""
+					}
+					if stored["id"] != "42" || stored["name"] != name || stored["displayName"] != wantDisplayName {
+						t.Fatalf("unexpected user: %v", stored)
+					}
+					if existing && creates != 0 || !existing && creates != 1 {
+						t.Fatalf("unexpected creates: %d", creates)
+					}
+				})
+			}
+		}
+	}
+}

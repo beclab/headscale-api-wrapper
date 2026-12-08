@@ -117,9 +117,9 @@ func (s *headscaleUserSource) reconcileIdentitySnapshot(ctx context.Context, use
 		d, err = newIdentityDirectory(users)
 		if err == nil {
 			desired = map[string]struct{}{}
-			for name := range d.Names {
+			for name, username := range d.Names {
 				desired[name] = struct{}{}
-				desiredUsers = append(desiredUsers, client.User{ID: name})
+				desiredUsers = append(desiredUsers, d.Users[username])
 			}
 		}
 	} else {

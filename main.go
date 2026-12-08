@@ -84,6 +84,9 @@ func restyRequestError(operation string, err error) error {
 }
 
 func init() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate-identity" {
+		return // Offline initContainer command does not have an API key.
+	}
 	apiKey = os.Getenv("APIKEY")
 	if !strings.HasPrefix(apiKey, "hskey-api-") {
 		panic("APIKEY must be a hskey-api- key")
@@ -141,6 +144,12 @@ func requireOwnedNode(c *gin.Context, nodeID string) bool {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate-identity" {
+		if err := runIdentityMigration(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	log.SetFlags(log.Lshortfile | log.Ldate | log.Lmicroseconds)
 	if err := configureIdentityMode(identityMode); err != nil {
 		log.Fatal(err)
@@ -344,7 +353,7 @@ func resolveUserIDString(ctx context.Context, username string) (string, error) {
 	return "", fmt.Errorf("Headscale user %q does not exist", name)
 }
 
-func resolveUserIDStringWithCreate(ctx context.Context, username string, createIfMissing bool) (string, error) {
+func resolveUserIDStringWithCreate(ctx context.Context, username string, createIfMissing bool, displayName ...string) (string, error) {
 	users, err := listHeadscaleUsers(ctx)
 	if err != nil {
 		return "", err
@@ -359,8 +368,12 @@ func resolveUserIDStringWithCreate(ctx context.Context, username string, createI
 	if err := checkIdentityWrite(ctx); err != nil {
 		return "", err
 	}
+	body := map[string]string{"name": username}
+	if len(displayName) > 0 {
+		body["displayName"] = displayName[0]
+	}
 	resp, createErr := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
-		SetBody(map[string]string{"name": username}).
+		SetBody(body).
 		Post(url + "/user")
 
 	// Another concurrent request may have created the user first. Treat the
