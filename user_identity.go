@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/beclab/lldap/clients/go/client"
@@ -97,77 +99,51 @@ func (d *identityDirectory) mapping(toHeadscale bool) map[string]string {
 	}
 	return m
 }
-func requireUUIDUsers(users map[string]headscaleUser) error {
-	for name := range users {
-		if name == lldapBootstrapAdmin {
-			continue
-		}
-		if !strings.HasPrefix(name, "u-") || !uuidPattern.MatchString(strings.TrimPrefix(name, "u-")) {
-			return fmt.Errorf("%w: unexpected user %q in UUID mode", errIdentityConflict, name)
-		}
-	}
-	return nil
+
+func isUUIDUserName(name string) bool {
+	uuid, ok := strings.CutPrefix(name, "u-")
+	return ok && uuidPattern.MatchString(uuid)
 }
+
 func (s *headscaleUserSource) reconcileIdentitySnapshot(ctx context.Context, users []client.User) error {
-	var desiredUsers []client.User
-	var desired map[string]struct{}
-	var d *identityDirectory
-	var err error
-	if identityMode == identityModeUUID {
-		d, err = newIdentityDirectory(users)
-		if err == nil {
-			desired = map[string]struct{}{}
-			for name, username := range d.Names {
-				desired[name] = struct{}{}
-				desiredUsers = append(desiredUsers, d.Users[username])
-			}
-		}
-	} else {
-		desiredUsers, desired, err = s.validateSnapshot(users)
-	}
+	d, err := newIdentityDirectory(users)
 	if err != nil {
 		return err
+	}
+	desiredUsers := make([]client.User, 0, len(d.Names))
+	for _, user := range d.Users {
+		desiredUsers = append(desiredUsers, user)
 	}
 	current, err := listHeadscaleUsers(ctx)
 	if err != nil {
 		return err
 	}
-	if identityState.Load() != identityValidated {
-		if identityMode == identityModeUUID {
-			err = requireUUIDUsers(current)
-		} else {
-			for name := range current {
-				if _, exists := desired[name]; !exists && strings.HasPrefix(name, "u-") && uuidPattern.MatchString(strings.TrimPrefix(name, "u-")) {
-					err = fmt.Errorf("%w: unexpected user %q in user-ID mode", errIdentityConflict, name)
-					break
-				}
-			}
-		}
-		identityValidationResult(err)
-		if err != nil {
-			return err
-		}
-	}
-	if d != nil {
-		if s.auditNames == nil {
-			s.auditNames = map[string]string{}
-		}
-		for name := range s.auditNames {
-			if _, exists := current[name]; !exists {
-				delete(s.auditNames, name)
-			}
-		}
-		for name, username := range d.Names {
-			s.auditNames[name] = username
-		}
-	}
-	stale := []string{}
+	// Reconciliation itself needs write access. Unmanaged names never enter stale.
+	identityValidated.Store(true)
+	var stale, invalid []string
 	for name := range current {
-		if name != lldapBootstrapAdmin {
-			if _, exists := desired[name]; !exists {
-				stale = append(stale, name)
-			}
+		if !isUUIDUserName(name) {
+			invalid = append(invalid, name)
+			continue
 		}
+		if _, exists := d.Names[name]; !exists {
+			stale = append(stale, name)
+		}
+	}
+	if len(invalid) > 0 {
+		sort.Strings(invalid)
+		log.Printf("Headscale user sync warning: skipping %d unmanaged users: %q", len(invalid), invalid)
+	}
+	if s.auditNames == nil {
+		s.auditNames = map[string]string{}
+	}
+	for name := range s.auditNames {
+		if _, exists := current[name]; !exists {
+			delete(s.auditNames, name)
+		}
+	}
+	for name, username := range d.Names {
+		s.auditNames[name] = username
 	}
 	cleanupErr := s.removeUsersFromCurrent(ctx, stale, current)
 	createErr := s.ensureUsers(ctx, desiredUsers, current)
@@ -294,9 +270,6 @@ func translatePolicy(policy string, names map[string]string) (string, error) {
 	return string(out), err
 }
 func getHeadscalePolicy(ctx context.Context) (headscalePolicyResponse, error) {
-	if identityMode == identityModeUserID {
-		return getRawHeadscalePolicy(ctx)
-	}
 	result, err := getRawHeadscalePolicy(ctx)
 	if err != nil {
 		return result, err
@@ -309,9 +282,6 @@ func getHeadscalePolicy(ctx context.Context) (headscalePolicyResponse, error) {
 	return result, err
 }
 func setHeadscalePolicy(ctx context.Context, policy string) error {
-	if identityMode == identityModeUserID {
-		return setRawHeadscalePolicy(ctx, policy)
-	}
 	d, ok := ctx.Value(identityDirectoryKey{}).(*identityDirectory)
 	if !ok {
 		return errors.New("policy write requires pinned identity directory")
@@ -333,9 +303,6 @@ func setHeadscalePolicy(ctx context.Context, policy string) error {
 // Present the already authenticated/authorized owner without another lookup.
 // A successful mutation must not become an error solely for response decoration.
 func presentResponseUser(result interface{}, field, username string) {
-	if identityMode == identityModeUserID {
-		return
-	}
 	root, _ := result.(map[string]interface{})
 	object, _ := root[field].(map[string]interface{})
 	if object == nil {

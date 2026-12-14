@@ -76,7 +76,7 @@ func TestHeadscaleUserLookupHonorsCancellation(t *testing.T) {
 	t.Cleanup(func() { url = oldURL })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := resolveUserIDString(ctx, "alice")
+	_, err := resolveHeadscaleUserID(ctx, "alice")
 	if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("lookup did not stop at deadline: %v", err)
 	}

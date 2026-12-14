@@ -155,7 +155,7 @@ func putLanGroup(c *gin.Context) {
 	aliases := policyUserAliases(users)
 	changed := !reflect.DeepEqual(groups[lanGroupPrefix+name], aliases)
 	for _, u := range users {
-		if _, err = resolveUserIDString(c.Request.Context(), u); err != nil {
+		if _, err = resolveHeadscaleUserID(c.Request.Context(), u); err != nil {
 			writeSubnetRouterError(c, err)
 			return
 		}

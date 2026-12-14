@@ -20,7 +20,7 @@ import (
 )
 
 func TestHeadscaleUserSourceInitialLoadCreatesAndSafelyDeletes(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	var mu sync.Mutex
 	users := map[string]string{"u-11111111-1111-3111-8111-111111111111": "1", "u-33333333-3333-3333-8333-333333333333": "2"}
 	policy := `{
@@ -142,61 +142,8 @@ func TestHeadscaleUserSourceInitialLoadCreatesAndSafelyDeletes(t *testing.T) {
 	}
 }
 
-func TestHeadscaleUserSourcePreservesUnsupportedUsernameAndContinuesReconcile(t *testing.T) {
-	testIdentityMode(t, identityModeUserID)
-	var mu sync.Mutex
-	users := map[string]string{"bad@name": "1"}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/user", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		mu.Lock()
-		defer mu.Unlock()
-		switch r.Method {
-		case http.MethodGet:
-			items := make([]headscaleUser, 0, len(users))
-			for name, id := range users {
-				items = append(items, headscaleUser{ID: id, Name: name})
-			}
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"users": items})
-		case http.MethodPost:
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			users[body["name"]] = "2"
-			w.WriteHeader(http.StatusCreated)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	restoreURL := url
-	url = server.URL + "/api/v1"
-	defer func() { url = restoreURL }()
-	source := &headscaleUserSource{}
-	// "bad@name" cannot be represented safely in policy. Its presence in LLDAP
-	// must preserve the existing Headscale identity while bob is still created.
-	if err := source.reconcileSnapshot(context.Background(), []client.User{
-		{ID: "admin"},
-		{ID: "bad@name"},
-		{ID: "bob"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	_, bobExists := users["bob"]
-	_, unsupportedExists := users["bad@name"]
-	mu.Unlock()
-	if !bobExists {
-		t.Fatal("valid user was not created alongside an unsupported LLDAP id")
-	}
-	if !unsupportedExists {
-		t.Fatal("unsupported LLDAP user id was mistaken for a deleted user")
-	}
-}
-
 func TestHeadscaleUserSourceRejectsUnsupportedUsernameBeforeMutation(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("invalid directory must not reach Headscale: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -214,10 +161,10 @@ func TestHeadscaleUserSourceRejectsUnsupportedUsernameBeforeMutation(t *testing.
 }
 
 func TestHeadscaleUserSourceApplyChangesCreatesAndDeletes(t *testing.T) {
-	testIdentityMode(t, identityModeUserID)
+	testIdentityValidated(t)
 	var mu sync.Mutex
-	users := map[string]string{"stale": "2"}
-	policy := `{"acls":[{"action":"accept","src":["stale@"],"dst":["tag:olares:22"]}],"groups":{}}`
+	users := map[string]string{"u-" + aliceUUID: "2"}
+	policy := `{"acls":[{"action":"accept","src":["u-11111111-1111-3111-8111-111111111111@"],"dst":["tag:olares:22"]}],"groups":{}}`
 	policyUpdated := false
 	deleted := false
 
@@ -249,7 +196,7 @@ func TestHeadscaleUserSourceApplyChangesCreatesAndDeletes(t *testing.T) {
 		}
 		mu.Lock()
 		deleted = policyUpdated
-		delete(users, "stale")
+		delete(users, "u-"+aliceUUID)
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	})
@@ -288,15 +235,15 @@ func TestHeadscaleUserSourceApplyChangesCreatesAndDeletes(t *testing.T) {
 
 	source := &headscaleUserSource{}
 	if err := source.applyChanges(context.Background(), client.Changes{
-		UsersAdded:   []client.User{{ID: "bob"}},
-		UsersRemoved: []client.User{{ID: "stale"}},
+		UsersAdded:   []client.User{{ID: "bob", UUID: bobUUID}},
+		UsersRemoved: []client.User{{ID: "stale", UUID: aliceUUID}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	mu.Lock()
-	_, bobExists := users["bob"]
-	_, staleExists := users["stale"]
+	_, bobExists := users["u-"+bobUUID]
+	_, staleExists := users["u-"+aliceUUID]
 	mu.Unlock()
 	if !bobExists {
 		t.Fatal("applyChanges did not create the added user")
@@ -307,7 +254,7 @@ func TestHeadscaleUserSourceApplyChangesCreatesAndDeletes(t *testing.T) {
 }
 
 func TestHeadscaleUserSourceConcurrentCreateIsIdempotent(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	var mu sync.Mutex
 	listCalls := 0
 	mux := http.NewServeMux()
@@ -347,7 +294,7 @@ func TestHeadscaleUserSourceConcurrentCreateIsIdempotent(t *testing.T) {
 }
 
 func TestHeadscaleUserSourceRejectsIncompleteSnapshotBeforeMutation(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	mutated := false
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readonly/snapshot", func(w http.ResponseWriter, _ *http.Request) {
@@ -374,7 +321,7 @@ func TestHeadscaleUserSourceRejectsIncompleteSnapshotBeforeMutation(t *testing.T
 }
 
 func TestHeadscaleUserSourceRetriesInitialSnapshotWithoutBlockingStartup(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityGate(t, false)
 	var mu sync.Mutex
 	snapshotCalls := 0
 	userCreated := false
@@ -453,10 +400,13 @@ func TestHeadscaleUserSourceRetriesInitialSnapshotWithoutBlockingStartup(t *test
 	if calls < 2 {
 		t.Fatalf("snapshot calls = %d, want at least 2", calls)
 	}
+	if err := checkIdentityWrite(ctx); err != nil {
+		t.Fatalf("user writes did not recover after directory retry: %v", err)
+	}
 }
 
 func TestNATSDriverRestartsAfterUnexpectedExit(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	attempts := 0
@@ -483,7 +433,7 @@ func TestNATSDriverRestartsAfterUnexpectedExit(t *testing.T) {
 }
 
 func TestHeadscaleUserSourceFullReconcileDeletesRemovedUser(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	deleted := false
 	adminDeleted := false
 	mux := http.NewServeMux()
@@ -533,12 +483,12 @@ func TestHeadscaleUserSourceFullReconcileDeletesRemovedUser(t *testing.T) {
 		t.Fatal("full reconciliation did not delete the removed user")
 	}
 	if adminDeleted {
-		t.Fatal("full reconciliation deleted the LLDAP bootstrap admin")
+		t.Fatal("full reconciliation deleted the unexpected Headscale admin")
 	}
 }
 
 func TestHeadscaleUserSourceRejectsSurroundingWhitespaceInUserID(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	_, err := newIdentityDirectory([]client.User{{ID: lldapBootstrapAdmin}, {ID: " alice ", UUID: aliceUUID}})
 	if err == nil {
 		t.Fatal("expected surrounding whitespace in LLDAP user id to be rejected")
@@ -546,7 +496,7 @@ func TestHeadscaleUserSourceRejectsSurroundingWhitespaceInUserID(t *testing.T) {
 }
 
 func TestRemoveUserReferences(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	document, err := parsePolicyDocument([]byte(`{
   "acls":[
     {"action":"accept","src":["alice@"],"dst":["tag:olares:22"]},
@@ -588,9 +538,9 @@ type identityBackend struct {
 	nextID      int
 }
 
-func newIdentityBackend(t *testing.T, mode string) *identityBackend {
+func newIdentityBackend(t *testing.T) *identityBackend {
 	t.Helper()
-	testIdentityMode(t, mode)
+	testIdentityValidated(t)
 	b := &identityBackend{users: map[string]string{}, policy: `{"acls":[]}`, nextID: 100}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -651,107 +601,106 @@ func newIdentityBackend(t *testing.T, mode string) *identityBackend {
 	return b
 }
 
-func TestDualModeReconcileFailuresDoNotBlockCreation(t *testing.T) {
-	for _, mode := range []string{identityModeUserID, identityModeUUID} {
-		t.Run(mode, func(t *testing.T) {
-			b := newIdentityBackend(t, mode)
-			old, newName, badName := "old", "alice", "bob"
-			if mode == identityModeUUID {
-				old = "u-33333333-3333-3333-8333-333333333333"
-				newName = "u-" + aliceUUID
-				badName = "u-" + bobUUID
-			}
-			b.users[old] = "7"
-			b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:old":[%q]},"tagOwners":{"tag:old":[%q]}}`, old+"@", old+"@")
-			b.failCleanup = true
-			b.failCreate = badName
-			snap := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID}, {ID: "bob", UUID: bobUUID}}
-			s := &headscaleUserSource{}
-			err := s.reconcileSnapshot(context.Background(), snap)
-			if err == nil || !strings.Contains(err.Error(), "policy") || !strings.Contains(err.Error(), "create user") {
-				t.Fatalf("missing joined errors: %v", err)
-			}
-			if b.users[newName] == "" || b.users[old] == "" || identityState.Load() != identityValidated {
-				t.Fatalf("users=%v state=%d", b.users, identityState.Load())
-			}
-			if len(b.writes) < 2 || b.writes[0] != "PUT /policy" {
-				t.Fatalf("write order=%v", b.writes)
-			}
-			if _, err := createPreAuthKey(context.Background(), &createPreAuthKeyRequest{User: b.users[newName]}, preauthkeyStr); err != nil {
-				t.Fatal(err)
-			}
-			b.failCleanup = false
-			b.failCreate = ""
-			if err = s.reconcileSnapshot(context.Background(), snap); err != nil {
-				t.Fatal(err)
-			}
-			if b.users[old] != "" || b.users[badName] == "" || strings.Contains(b.policy, old+"@") {
-				t.Fatalf("users=%v policy=%s", b.users, b.policy)
-			}
-			b.failList = true
-			before := len(b.writes)
-			if err = s.reconcileSnapshot(context.Background(), snap); err == nil || identityState.Load() != identityValidated || len(b.writes) != before {
-				t.Fatal("failed user-list read mutated users or closed the startup gate")
-			}
-		})
-	}
-}
-
-func TestDualModeStartupConflictsStopAllWrites(t *testing.T) {
-	for _, mode := range []string{identityModeUserID, identityModeUUID} {
-		t.Run(mode, func(t *testing.T) {
-			b := newIdentityBackend(t, mode)
-			foreign := "alice"
-			if mode == identityModeUserID {
-				foreign = "u-" + aliceUUID
-			}
-			b.users[foreign] = "7"
-			identityState.Store(identityPending)
-			s := &headscaleUserSource{}
-			snapshot := []client.User{{ID: "admin"}, {ID: "bob", UUID: bobUUID}}
-			if err := s.reconcileSnapshot(context.Background(), snapshot); !errors.Is(err, errIdentityConflict) {
-				t.Fatalf("wrong error: %v", err)
-			}
-			if len(b.writes) != 0 || identityState.Load() != identityConflict {
-				t.Fatalf("writes=%v state=%d", b.writes, identityState.Load())
-			}
-			b.failList = true
-			s.reconcileSnapshot(context.Background(), snapshot)
-			if identityState.Load() != identityConflict {
-				t.Fatal("forgot confirmed conflict")
-			}
-			b.failList = false
-			delete(b.users, foreign)
-			if err := s.reconcileSnapshot(context.Background(), snapshot); err != nil || identityState.Load() != identityValidated {
-				t.Fatalf("did not recover: %v", err)
-			}
-		})
-	}
-}
-
-func TestLegacyUUIDShapedRealUsernameAndMissingUUID(t *testing.T) {
-	b := newIdentityBackend(t, identityModeUserID)
-	name := "u-" + aliceUUID
-	b.users[name] = "7"
-	identityState.Store(identityPending)
+func TestUUIDReconcileFailuresDoNotBlockCreation(t *testing.T) {
+	b := newIdentityBackend(t)
+	old := "u-33333333-3333-3333-8333-333333333333"
+	newName := "u-" + aliceUUID
+	badName := "u-" + bobUUID
+	b.users[old] = "7"
+	b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:old":[%q]},"tagOwners":{"tag:old":[%q]}}`, old+"@", old+"@")
+	b.users["admin"] = "8" // Isolation must not mask either operation failure.
+	b.failCleanup = true
+	b.failCreate = badName
+	snap := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID}, {ID: "bob", UUID: bobUUID}}
 	s := &headscaleUserSource{}
-	if err := s.reconcileSnapshot(context.Background(), []client.User{{ID: "admin"}, {ID: name}, {ID: "bob"}}); err != nil {
+	err := s.reconcileSnapshot(context.Background(), snap)
+	if err == nil || !strings.Contains(err.Error(), "policy") || !strings.Contains(err.Error(), "create user") {
+		t.Fatalf("missing joined errors: %v", err)
+	}
+	if b.users[newName] == "" || b.users[old] == "" || !identityValidated.Load() {
+		t.Fatalf("users=%v validated=%t", b.users, identityValidated.Load())
+	}
+	if len(b.writes) < 2 || b.writes[0] != "PUT /policy" {
+		t.Fatalf("write order=%v", b.writes)
+	}
+	if _, err := createPreAuthKey(context.Background(), &createPreAuthKeyRequest{User: b.users[newName]}, preauthkeyStr); err != nil {
 		t.Fatal(err)
 	}
-	if b.users[name] != "7" || b.users["bob"] == "" {
-		t.Fatal(b.users)
+	b.failCleanup = false
+	b.failCreate = ""
+	if err = s.reconcileSnapshot(context.Background(), snap); err != nil {
+		t.Fatal(err)
 	}
-	b.writes = nil
-	// Only a subsequent startup checks this now-ambiguous legacy name.
-	identityState.Store(identityPending)
-	if err := s.reconcileSnapshot(context.Background(), []client.User{{ID: "admin"}, {ID: "bob"}}); !errors.Is(err, errIdentityConflict) || len(b.writes) != 0 {
-		t.Fatalf("err=%v writes=%v", err, b.writes)
+	if b.users[old] != "" || b.users[badName] == "" || strings.Contains(b.policy, old+"@") {
+		t.Fatalf("users=%v policy=%s", b.users, b.policy)
+	}
+	b.failList = true
+	before := len(b.writes)
+	if err = s.reconcileSnapshot(context.Background(), snap); err == nil || !identityValidated.Load() || len(b.writes) != before {
+		t.Fatal("failed user-list read mutated users or closed the startup gate")
+	}
+}
+
+func TestUUIDStartupSkipsUnmanagedUsers(t *testing.T) {
+	b := newIdentityBackend(t)
+	identityValidated.Store(false)
+	b.users["admin"], b.users["alice"], b.users["u-NOT-A-UUID"] = "7", "8", "9"
+	s := &headscaleUserSource{}
+	snapshot := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID}}
+	if err := s.reconcileSnapshot(context.Background(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if !identityValidated.Load() || b.users["u-"+aliceUUID] == "" || b.users["admin"] != "7" || b.users["alice"] != "8" || b.users["u-NOT-A-UUID"] != "9" {
+		t.Fatalf("validated=%t users=%v", identityValidated.Load(), b.users)
+	}
+	if !reflect.DeepEqual(b.writes, []string{"POST /user"}) {
+		t.Fatalf("unexpected startup writes: %v", b.writes)
+	}
+}
+
+func TestUnmanagedUsersAreSkipped(t *testing.T) {
+	b := newIdentityBackend(t)
+	source := &headscaleUserSource{}
+	snapshot := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID}}
+	invalid := map[string]string{"admin": "1", "alice": "2", "u-NOT-A-UUID": "3"}
+	for name, id := range invalid {
+		b.users[name] = id
+	}
+	stale := "u-" + bobUUID
+	b.users[stale] = "4"
+	b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:existing":["admin@","alice@","u-NOT-A-UUID@",%q]}}`, stale+"@")
+	var output bytes.Buffer
+	err := func() error {
+		previous := log.Writer()
+		log.SetOutput(&output)
+		defer log.SetOutput(previous)
+		return source.reconcileSnapshot(context.Background(), snapshot)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(output.String(), "skipping 3 unmanaged users") != 1 {
+		t.Fatalf("expected one warning for the batch, got %s", output.String())
+	}
+	for name, id := range invalid {
+		if b.users[name] != id || !strings.Contains(b.policy, name+"@") || !strings.Contains(output.String(), fmt.Sprintf("%q", name)) {
+			t.Fatalf("unexpected handling of %q: users=%v policy=%s logs=%s", name, b.users, b.policy, output.String())
+		}
+	}
+	if b.users[stale] != "" || strings.Contains(b.policy, stale+"@") || b.users["u-"+aliceUUID] == "" {
+		t.Fatalf("valid identities not reconciled: users=%v policy=%s", b.users, b.policy)
+	}
+	router := newAPIRouter()
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusOK || !identityValidated.Load() || checkIdentityWrite(context.Background()) != nil {
+		t.Fatalf("unmanaged users blocked identity writes: status=%d validated=%t", w.Code, identityValidated.Load())
 	}
 }
 
 func TestUUIDStrictPolicyDeletionWindow(t *testing.T) {
 	testDirectory(t)
-	b := newIdentityBackend(t, identityModeUUID)
+	b := newIdentityBackend(t)
 	old := "u-33333333-3333-3333-8333-333333333333"
 	b.users[old] = "7"
 	b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:old":[%q]},"tagOwners":{"tag:old":[%q]}}`, old+"@", old+"@")
@@ -763,7 +712,7 @@ func TestUUIDStrictPolicyDeletionWindow(t *testing.T) {
 	if _, err = getHeadscalePolicy(ctx); err == nil || !strings.Contains(err.Error(), "unmapped policy identity") {
 		t.Fatalf("expected strict failure: %v", err)
 	}
-	if len(b.writes) != 0 || identityState.Load() != identityValidated {
+	if len(b.writes) != 0 || !identityValidated.Load() {
 		t.Fatal("read mutated state")
 	}
 	s := &headscaleUserSource{}
@@ -786,61 +735,83 @@ func TestUUIDStrictPolicyDeletionWindow(t *testing.T) {
 
 }
 
+func TestStartRetryAfterValidationSkipsInvalidIdentities(t *testing.T) {
+	testDirectory(t)
+	b := newIdentityBackend(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := &headscaleUserSource{cfg: userSyncConfig{
+		readonlyURL: os.Getenv("LLDAP_READONLY_URL"),
+		natsURL:     "nats://127.0.0.1:1", natsDurable: "identity-retry", interval: time.Hour,
+	}}
+	identityValidated.Store(false)
+	b.failCreate = "u-" + aliceUUID
+	if err := source.Start(ctx); err == nil || !strings.Contains(err.Error(), "create user") || !identityValidated.Load() {
+		t.Fatalf("expected failed creation after validation, got err=%v validated=%t", err, identityValidated.Load())
+	}
+
+	// An unmanaged account appears between attempts. Real failures still retry.
+	b.users["admin"] = "7"
+	if err := source.Start(ctx); err == nil || !strings.Contains(err.Error(), "create user") {
+		t.Fatalf("expected only the creation failure, got %v", err)
+	}
+	b.failCreate = ""
+	if err := source.Start(ctx); err != nil {
+		t.Fatalf("isolated account blocked driver startup: %v", err)
+	}
+	if b.users["admin"] != "7" || b.users["u-"+aliceUUID] == "" || !identityValidated.Load() {
+		t.Fatalf("unexpected retry result: users=%v validated=%t", b.users, identityValidated.Load())
+	}
+}
+
 func TestInitialValidationDoesNotWaitForNATS(t *testing.T) {
 	testDirectory(t)
-	b := newIdentityBackend(t, identityModeUUID)
+	b := newIdentityBackend(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Snapshot and reconciliation execute before the asynchronous NATS driver.
 	source := &headscaleUserSource{cfg: userSyncConfig{readonlyURL: "", natsURL: "nats://127.0.0.1:1", natsDurable: "identity-test", interval: time.Hour}}
 	source.cfg.readonlyURL = os.Getenv("LLDAP_READONLY_URL")
-	identityState.Store(identityPending)
+	identityValidated.Store(false)
 	if err := source.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if identityState.Load() != identityValidated || b.users["u-"+aliceUUID] == "" {
+	if !identityValidated.Load() || b.users["u-"+aliceUUID] == "" {
 		t.Fatal("NATS blocked initial identities")
 	}
 }
 
-func TestExistingModeRepeatedReconciliationPreservesIdentity(t *testing.T) {
-	for _, mode := range []string{identityModeUserID, identityModeUUID} {
-		t.Run(mode, func(t *testing.T) {
-			b := newIdentityBackend(t, mode)
-			alice, bob := "alice", "bob"
-			if mode == identityModeUUID {
-				alice, bob = "u-"+aliceUUID, "u-"+bobUUID
-			}
-			b.users[alice], b.users["admin"] = "7", "8"
-			b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:existing":[%q]}}`, alice+"@")
-			policy := b.policy
-			snapshot := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID}}
-			for i := 0; i < 2; i++ {
-				// A new source and pending gate model another upgrade/restart.
-				identityState.Store(identityPending)
-				if err := (&headscaleUserSource{}).reconcileSnapshot(context.Background(), snapshot); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if len(b.writes) != 0 {
-				t.Fatalf("existing identity triggered writes: %v", b.writes)
-			}
-			snapshot = append(snapshot, client.User{ID: "bob", UUID: bobUUID})
-			if err := (&headscaleUserSource{}).reconcileSnapshot(context.Background(), snapshot); err != nil {
-				t.Fatal(err)
-			}
-			if b.users[alice] != "7" || b.users["admin"] != "8" || b.users[bob] == "" || b.policy != policy {
-				t.Fatalf("identity mode or existing data changed: users=%v policy=%s", b.users, b.policy)
-			}
-			if len(b.writes) != 1 || b.writes[0] != "POST /user" {
-				t.Fatalf("unexpected writes while adding a user: %v", b.writes)
-			}
-		})
+func TestUUIDRepeatedReconciliationPreservesIdentity(t *testing.T) {
+	b := newIdentityBackend(t)
+	alice, bob := "u-"+aliceUUID, "u-"+bobUUID
+	b.users[alice] = "7"
+	b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:existing":[%q]}}`, alice+"@")
+	policy := b.policy
+	snapshot := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID}}
+	for i := 0; i < 2; i++ {
+		// A new source and pending gate model another upgrade/restart.
+		identityValidated.Store(false)
+		if err := (&headscaleUserSource{}).reconcileSnapshot(context.Background(), snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(b.writes) != 0 {
+		t.Fatalf("existing identity triggered writes: %v", b.writes)
+	}
+	snapshot = append(snapshot, client.User{ID: "bob", UUID: bobUUID})
+	if err := (&headscaleUserSource{}).reconcileSnapshot(context.Background(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if b.users[alice] != "7" || b.users[bob] == "" || b.policy != policy {
+		t.Fatalf("existing identity data changed: users=%v policy=%s", b.users, b.policy)
+	}
+	if len(b.writes) != 1 || b.writes[0] != "POST /user" {
+		t.Fatalf("unexpected writes while adding a user: %v", b.writes)
 	}
 }
 
 func TestIdentityRevocationAudit(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	for _, tc := range []struct {
 		name, failStage string
 		warm            bool
@@ -975,66 +946,59 @@ func TestIdentityRevocationAudit(t *testing.T) {
 // Incremental callbacks use only the supplied identities. In particular, a
 // removed UUID is no longer available in LLDAP and must come from the callback.
 func TestIncrementalIdentitySyncRetriesWithoutDirectoryLookup(t *testing.T) {
-	for _, mode := range []string{identityModeUserID, identityModeUUID} {
-		t.Run(mode, func(t *testing.T) {
-			b := newIdentityBackend(t, mode)
-			t.Setenv("LLDAP_READONLY_URL", "http://127.0.0.1:1")
-			s := &headscaleUserSource{}
-			old := client.User{ID: "old", UUID: "33333333-3333-3333-8333-333333333333"}
-			alice := client.User{ID: "alice", UUID: aliceUUID}
-			bob := client.User{ID: "bob", UUID: bobUUID}
-			name := func(u client.User) string {
-				if mode == identityModeUUID {
-					return "u-" + u.UUID
-				}
-				return u.ID
-			}
-			oldName, aliceName, bobName := name(old), name(alice), name(bob)
-			b.users["admin"], b.users[oldName] = "1", "7"
-			b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:old":[%q]}}`, oldName+"@")
-			ch := client.Changes{UsersAdded: []client.User{alice, bob}, UsersRemoved: []client.User{old, {ID: "admin"}}}
-			identityState.Store(identityPending)
-			if err := s.applyChanges(context.Background(), ch); !errors.Is(err, errIdentityNotValidated) || len(b.writes) != 0 {
-				t.Fatalf("incremental writes before startup validation: %v %v", err, b.writes)
-			}
-			identityState.Store(identityValidated)
-			b.failCleanup, b.failCreate = true, bobName
-			err := s.applyChanges(context.Background(), ch)
-			if err == nil || !strings.Contains(err.Error(), "policy") || !strings.Contains(err.Error(), "create user") {
-				t.Fatalf("expected independent create and cleanup failures: %v", err)
-			}
-			if b.users[aliceName] == "" || b.users[oldName] != "7" || b.users["admin"] != "1" || identityState.Load() != identityValidated {
-				t.Fatalf("users=%v state=%d", b.users, identityState.Load())
-			}
-			b.failCleanup, b.failCreate = false, ""
-			b.failList = true
-			before := len(b.writes)
-			if err := s.applyChanges(context.Background(), ch); err == nil || len(b.writes) != before || identityState.Load() != identityValidated {
-				t.Fatalf("failed read changed gate/data: %v", err)
-			}
-			b.failList = false
-			if err := s.applyChanges(context.Background(), ch); err != nil {
-				t.Fatal(err)
-			}
-			if b.users[oldName] != "" || b.users[bobName] == "" || strings.Contains(b.policy, oldName+"@") {
-				t.Fatal(b.users, b.policy)
-			}
-			before = len(b.writes)
-			if err := s.applyChanges(context.Background(), ch); err != nil || len(b.writes) != before {
-				t.Fatalf("retry not idempotent: %v %v", err, b.writes)
-			}
-			b.failList = true
-			if err := s.applyChanges(context.Background(), client.Changes{MembersAdded: []client.GroupMembership{{UserID: "alice"}}}); err != nil {
-				t.Fatal("membership-only event queried users", err)
-			}
-		})
+	b := newIdentityBackend(t)
+	t.Setenv("LLDAP_READONLY_URL", "http://127.0.0.1:1")
+	s := &headscaleUserSource{}
+	old := client.User{ID: "old", UUID: "33333333-3333-3333-8333-333333333333"}
+	alice := client.User{ID: "alice", UUID: aliceUUID}
+	bob := client.User{ID: "bob", UUID: bobUUID}
+	name := func(u client.User) string {
+		return "u-" + u.UUID
+	}
+	oldName, aliceName, bobName := name(old), name(alice), name(bob)
+	b.users["admin"], b.users[oldName] = "1", "7"
+	b.policy = fmt.Sprintf(`{"acls":[],"groups":{"group:old":[%q]}}`, oldName+"@")
+	ch := client.Changes{UsersAdded: []client.User{alice, bob}, UsersRemoved: []client.User{old, {ID: "admin"}}}
+	identityValidated.Store(false)
+	if err := s.applyChanges(context.Background(), ch); !errors.Is(err, errIdentityNotValidated) || len(b.writes) != 0 {
+		t.Fatalf("incremental writes before startup validation: %v %v", err, b.writes)
+	}
+	identityValidated.Store(true)
+	b.failCleanup, b.failCreate = true, bobName
+	err := s.applyChanges(context.Background(), ch)
+	if err == nil || !strings.Contains(err.Error(), "policy") || !strings.Contains(err.Error(), "create user") {
+		t.Fatalf("expected independent create and cleanup failures: %v", err)
+	}
+	if b.users[aliceName] == "" || b.users[oldName] != "7" || b.users["admin"] != "1" || !identityValidated.Load() {
+		t.Fatalf("users=%v validated=%t", b.users, identityValidated.Load())
+	}
+	b.failCleanup, b.failCreate = false, ""
+	b.failList = true
+	before := len(b.writes)
+	if err := s.applyChanges(context.Background(), ch); err == nil || len(b.writes) != before || !identityValidated.Load() {
+		t.Fatalf("failed read changed gate/data: %v", err)
+	}
+	b.failList = false
+	if err := s.applyChanges(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+	if b.users[oldName] != "" || b.users[bobName] == "" || strings.Contains(b.policy, oldName+"@") {
+		t.Fatal(b.users, b.policy)
+	}
+	before = len(b.writes)
+	if err := s.applyChanges(context.Background(), ch); err != nil || len(b.writes) != before {
+		t.Fatalf("retry not idempotent: %v %v", err, b.writes)
+	}
+	b.failList = true
+	if err := s.applyChanges(context.Background(), client.Changes{MembersAdded: []client.GroupMembership{{UserID: "alice"}}}); err != nil {
+		t.Fatal("membership-only event queried users", err)
 	}
 }
 
 func TestIncrementalInvalidUUIDDoesNotPartiallyWrite(t *testing.T) {
-	b := newIdentityBackend(t, identityModeUUID)
+	b := newIdentityBackend(t)
 	ch := client.Changes{UsersAdded: []client.User{{ID: "alice", UUID: aliceUUID}, {ID: "bob", UUID: "invalid"}}}
-	if err := (&headscaleUserSource{}).applyChanges(context.Background(), ch); err == nil || len(b.writes) != 0 || identityState.Load() != identityValidated {
+	if err := (&headscaleUserSource{}).applyChanges(context.Background(), ch); err == nil || len(b.writes) != 0 || !identityValidated.Load() {
 		t.Fatalf("invalid batch changed data or global gate: %v %v", err, b.writes)
 	}
 }
@@ -1042,80 +1006,74 @@ func TestIncrementalInvalidUUIDDoesNotPartiallyWrite(t *testing.T) {
 // A legacy server needs only list/create: any metadata update, rename or device
 // operation fails this test, including when an existing display name is empty.
 func TestUserDisplayNameOnlyOnCreate(t *testing.T) {
-	for _, mode := range []string{identityModeUUID, identityModeUserID} {
-		for _, incremental := range []bool{false, true} {
-			for _, existing := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/incremental=%t/existing=%t", mode, incremental, existing), func(t *testing.T) {
-					testIdentityMode(t, mode)
-					identityValidationResult(nil)
-					name := "alice"
-					if mode == identityModeUUID {
-						name = "u-" + aliceUUID
-					}
-					var stored map[string]string
-					if existing {
-						stored = map[string]string{"id": "42", "name": name, "displayName": ""}
-					}
-					creates := 0
-					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						w.Header().Set("Content-Type", "application/json")
-						switch {
-						case r.Method == http.MethodGet && r.URL.Path == "/user":
-							users := []map[string]string{}
-							if stored != nil {
-								users = append(users, stored)
-							}
-							json.NewEncoder(w).Encode(map[string]any{"users": users})
-						case r.Method == http.MethodPost && r.URL.Path == "/user":
-							creates++
-							var body map[string]string
-							if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-								t.Error(err)
-							}
-							if len(body) != 2 || body["name"] != name || body["displayName"] != "alice" {
-								t.Errorf("unexpected create body: %v", body)
-							}
-							stored = map[string]string{"id": "42", "name": body["name"], "displayName": body["displayName"]}
-							w.WriteHeader(http.StatusCreated)
-						default:
-							t.Errorf("unexpected metadata/identity/device operation: %s %s", r.Method, r.URL.Path)
-							w.WriteHeader(http.StatusNotFound)
+	for _, incremental := range []bool{false, true} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("incremental=%t/existing=%t", incremental, existing), func(t *testing.T) {
+				testIdentityValidated(t)
+				name := "u-" + aliceUUID
+				var stored map[string]string
+				if existing {
+					stored = map[string]string{"id": "42", "name": name, "displayName": ""}
+				}
+				creates := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/user":
+						users := []map[string]string{}
+						if stored != nil {
+							users = append(users, stored)
 						}
-					}))
-					defer server.Close()
-					oldURL := url
-					url = server.URL
-					defer func() { url = oldURL }()
-					user := client.User{ID: "alice", UUID: aliceUUID, DisplayName: "Alice Nickname"}
-					source := &headscaleUserSource{}
-					sync := func(updated bool) error {
-						if incremental {
-							changes := client.Changes{UsersAdded: []client.User{user}}
-							if updated {
-								changes = client.Changes{UsersUpdated: []client.UserUpdate{{Old: user, New: user}}}
-							}
-							return source.applyChanges(context.Background(), changes)
+						json.NewEncoder(w).Encode(map[string]any{"users": users})
+					case r.Method == http.MethodPost && r.URL.Path == "/user":
+						creates++
+						var body map[string]string
+						if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+							t.Error(err)
 						}
-						return source.reconcileSnapshot(context.Background(), []client.User{{ID: "admin"}, user})
+						if len(body) != 2 || body["name"] != name || body["displayName"] != "alice" {
+							t.Errorf("unexpected create body: %v", body)
+						}
+						stored = map[string]string{"id": "42", "name": body["name"], "displayName": body["displayName"]}
+						w.WriteHeader(http.StatusCreated)
+					default:
+						t.Errorf("unexpected metadata/identity/device operation: %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
 					}
-					if err := sync(false); err != nil {
-						t.Fatal(err)
+				}))
+				defer server.Close()
+				oldURL := url
+				url = server.URL
+				defer func() { url = oldURL }()
+				user := client.User{ID: "alice", UUID: aliceUUID, DisplayName: "Alice Nickname"}
+				source := &headscaleUserSource{}
+				sync := func(updated bool) error {
+					if incremental {
+						changes := client.Changes{UsersAdded: []client.User{user}}
+						if updated {
+							changes = client.Changes{UsersUpdated: []client.UserUpdate{{Old: user, New: user}}}
+						}
+						return source.applyChanges(context.Background(), changes)
 					}
-					if err := sync(true); err != nil {
-						t.Fatal(err)
-					}
-					wantDisplayName := "alice"
-					if existing {
-						wantDisplayName = ""
-					}
-					if stored["id"] != "42" || stored["name"] != name || stored["displayName"] != wantDisplayName {
-						t.Fatalf("unexpected user: %v", stored)
-					}
-					if existing && creates != 0 || !existing && creates != 1 {
-						t.Fatalf("unexpected creates: %d", creates)
-					}
-				})
-			}
+					return source.reconcileSnapshot(context.Background(), []client.User{{ID: "admin"}, user})
+				}
+				if err := sync(false); err != nil {
+					t.Fatal(err)
+				}
+				if err := sync(true); err != nil {
+					t.Fatal(err)
+				}
+				wantDisplayName := "alice"
+				if existing {
+					wantDisplayName = ""
+				}
+				if stored["id"] != "42" || stored["name"] != name || stored["displayName"] != wantDisplayName {
+					t.Fatalf("unexpected user: %v", stored)
+				}
+				if existing && creates != 0 || !existing && creates != 1 {
+					t.Fatalf("unexpected creates: %d", creates)
+				}
+			})
 		}
 	}
 }

@@ -84,9 +84,6 @@ func restyRequestError(operation string, err error) error {
 }
 
 func init() {
-	if len(os.Args) > 1 && os.Args[1] == "migrate-identity" {
-		return // Offline initContainer command does not have an API key.
-	}
 	apiKey = os.Getenv("APIKEY")
 	if !strings.HasPrefix(apiKey, "hskey-api-") {
 		panic("APIKEY must be a hskey-api- key")
@@ -94,11 +91,6 @@ func init() {
 	pflag.StringVar(&host, "host", "localhost", "headscale server hostname")
 	pflag.IntVar(&port, "port", 8080, "headscale server port")
 	pflag.StringVar(&config, "config", "/etc/headscale/config.yaml", "deprecated headscale config file")
-	defaultMode := os.Getenv("HEADSCALE_IDENTITY_MODE")
-	if defaultMode == "" {
-		defaultMode = identityModeUserID
-	}
-	pflag.StringVar(&identityMode, "identity-mode", defaultMode, "Headscale identity mode: user-id or uuid")
 	pflag.Parse()
 	url = fmt.Sprintf("http://%s:%d/api/v1", host, port)
 	// url = "https://headscale.hu9443.snowinning.com/api/v1"
@@ -144,16 +136,7 @@ func requireOwnedNode(c *gin.Context, nodeID string) bool {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "migrate-identity" {
-		if err := runIdentityMigration(os.Args[2:]); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
 	log.SetFlags(log.Lshortfile | log.Ldate | log.Lmicroseconds)
-	if err := configureIdentityMode(identityMode); err != nil {
-		log.Fatal(err)
-	}
 	if os.Getenv("LLDAP_READONLY_URL") == "" {
 		log.Fatal("LLDAP_READONLY_URL is required for identity synchronization")
 	}
@@ -183,17 +166,35 @@ func main() {
 		}()
 	}
 
-	// gin.SetMode(gin.ReleaseMode)
+	router := newAPIRouter()
+
+	policyRouter := gin.Default()
+	policyRouter.SetTrustedProxies(nil)
+	policyRouter.Use(identityWriteGuard())
+	policyRouter.GET("/internal/policy/application-ports", getApplicationPorts)
+	policyRouter.PUT("/internal/policy/application-ports", putApplicationPorts)
+	go func() {
+		if err := policyRouter.Run(fmt.Sprintf(":%d", internalPolicyPort)); err != nil {
+			log.Fatalf("application policy server failed: %v", err)
+		}
+	}()
+
+	if err := router.Run(":8000"); err != nil {
+		log.Fatalf("API server failed: %v", err)
+	}
+}
+
+func newAPIRouter() *gin.Engine {
 	router := gin.New()
 	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/readyz"}}), gin.Recovery())
 	router.SetTrustedProxies(nil)
-	router.Use(identityWriteGuard())
 
-	router.GET("/readyz", identityReadiness)
+	// HTTP and system enrollment can serve while identity sync retries.
+	router.GET("/readyz", func(c *gin.Context) { c.Status(http.StatusOK) })
 	registerBootstrap(router)
 
 	rgProxy := router.Group(proxyPrefix)
-	rgProxy.Use(requireAuthenticatedUser())
+	rgProxy.Use(identityWriteGuard(), requireAuthenticatedUser())
 	rgProxy.GET("/policy/self-mesh", getSelfMesh)
 	rgProxy.PUT("/policy/self-mesh", putSelfMesh)
 	rgProxy.GET("/olares-users", requireOwnerFor("list Olares users"), getOlaresUsers)
@@ -278,20 +279,7 @@ func main() {
 		logMutation(c, "node.rename", true, fmt.Sprintf("nodeID=%q", nodeID))
 	})
 
-	policyRouter := gin.Default()
-	policyRouter.SetTrustedProxies(nil)
-	policyRouter.Use(identityWriteGuard())
-	policyRouter.GET("/internal/policy/application-ports", getApplicationPorts)
-	policyRouter.PUT("/internal/policy/application-ports", putApplicationPorts)
-	go func() {
-		if err := policyRouter.Run(fmt.Sprintf(":%d", internalPolicyPort)); err != nil {
-			log.Fatalf("application policy server failed: %v", err)
-		}
-	}()
-
-	if err := router.Run(":8000"); err != nil {
-		log.Fatalf("API server failed: %v", err)
-	}
+	return router
 }
 
 func getPreAuthKey(c *gin.Context) {
@@ -310,7 +298,7 @@ func getPreAuthKey(c *gin.Context) {
 		return
 	}
 
-	uid, err := resolveUserIDString(c.Request.Context(), username)
+	uid, err := resolveHeadscaleUserID(c.Request.Context(), username)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, response{Code: requestHeadscaleError, Message: err.Error()})
 		return
@@ -331,10 +319,7 @@ func getPreAuthKey(c *gin.Context) {
 	logMutation(c, "preauthkey.create", true, fmt.Sprintf("username=%q", username))
 }
 
-func resolveUserIDString(ctx context.Context, username string) (string, error) {
-	if identityMode == identityModeUserID {
-		return resolveUserIDStringWithCreate(ctx, username, false)
-	}
+func resolveHeadscaleUserID(ctx context.Context, username string) (string, error) {
 	d, err := directoryForContext(ctx)
 	if err != nil {
 		return "", err
@@ -343,6 +328,10 @@ func resolveUserIDString(ctx context.Context, username string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return lookupHeadscaleUserID(ctx, name)
+}
+
+func lookupHeadscaleUserID(ctx context.Context, name string) (string, error) {
 	users, err := listHeadscaleUsers(ctx)
 	if err != nil {
 		return "", err
@@ -353,32 +342,25 @@ func resolveUserIDString(ctx context.Context, username string) (string, error) {
 	return "", fmt.Errorf("Headscale user %q does not exist", name)
 }
 
-func resolveUserIDStringWithCreate(ctx context.Context, username string, createIfMissing bool, displayName ...string) (string, error) {
+func ensureHeadscaleUser(ctx context.Context, name, displayName string) (string, error) {
 	users, err := listHeadscaleUsers(ctx)
 	if err != nil {
 		return "", err
 	}
-	if user, exists := users[username]; exists {
+	if user, exists := users[name]; exists {
 		return user.ID, nil
 	}
-	if !createIfMissing {
-		return "", fmt.Errorf("Headscale user %q does not exist", username)
-	}
-
 	if err := checkIdentityWrite(ctx); err != nil {
 		return "", err
 	}
-	body := map[string]string{"name": username}
-	if len(displayName) > 0 {
-		body["displayName"] = displayName[0]
-	}
+	body := map[string]string{"name": name, "displayName": displayName}
 	resp, createErr := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetBody(body).
 		Post(url + "/user")
 
 	// Another concurrent request may have created the user first. Treat the
 	// create operation as idempotent and use Headscale as the source of truth.
-	uid, lookupErr := resolveUserIDStringWithCreate(ctx, username, false)
+	uid, lookupErr := lookupHeadscaleUserID(ctx, name)
 	if lookupErr == nil {
 		return uid, nil
 	}
@@ -431,13 +413,9 @@ func listDevices(ctx context.Context) (listNodesAPIResponse, error) {
 }
 
 func getDevicesForUser(ctx context.Context, username string) (listNodesAPIResponse, error) {
-	var userID string
-	if identityMode == identityModeUUID {
-		var err error
-		userID, err = resolveUserIDString(ctx, username)
-		if err != nil {
-			return listNodesAPIResponse{}, err
-		}
+	userID, err := resolveHeadscaleUserID(ctx, username)
+	if err != nil {
+		return listNodesAPIResponse{}, err
 	}
 	result, err := listDevices(ctx)
 	if err != nil {
@@ -449,12 +427,6 @@ func getDevicesForUser(ctx context.Context, username string) (listNodesAPIRespon
 		var node nodeIdentity
 		if err := json.Unmarshal(rawNode, &node); err != nil {
 			return listNodesAPIResponse{}, fmt.Errorf("decode node identity failed: %w", err)
-		}
-		if identityMode == identityModeUserID {
-			if node.User.Name == username {
-				filtered = append(filtered, rawNode)
-			}
-			continue
 		}
 		if node.User.ID == userID && len(node.ForcedTags) == 0 && len(node.Tags) == 0 {
 			var fields map[string]json.RawMessage
@@ -500,13 +472,9 @@ func getDevicesForUser(ctx context.Context, username string) (listNodesAPIRespon
 }
 
 func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
-	var userID string
-	if identityMode == identityModeUUID {
-		var err error
-		userID, err = resolveUserIDString(ctx, username)
-		if err != nil {
-			return false, err
-		}
+	userID, err := resolveHeadscaleUserID(ctx, username)
+	if err != nil {
+		return false, err
 	}
 	result, err := listDevices(ctx)
 	if err != nil {
@@ -519,9 +487,6 @@ func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
 			return false, fmt.Errorf("decode node identity failed: %w", err)
 		}
 		if node.ID == nodeID {
-			if identityMode == identityModeUserID {
-				return node.User.Name == username, nil
-			}
 			return node.User.ID == userID && len(node.ForcedTags) == 0 && len(node.Tags) == 0, nil
 		}
 	}

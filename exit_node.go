@@ -88,7 +88,7 @@ func updateExitUser(c *gin.Context, grant bool) {
 		}
 		// Headscale validates user aliases during policy updates, so the user must
 		// already be synchronized from LLDAP.
-		if _, err := resolveUserIDString(c.Request.Context(), username); err != nil {
+		if _, err := resolveHeadscaleUserID(c.Request.Context(), username); err != nil {
 			c.JSON(http.StatusBadGateway, response{
 				Code:    requestHeadscaleError,
 				Message: fmt.Sprintf("ensure Headscale user %q: %v", username, err),

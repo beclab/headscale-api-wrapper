@@ -67,7 +67,7 @@ func handleSelfMesh(c *gin.Context, update bool) {
 	if update && state.Enabled != *request.Enabled {
 		if *request.Enabled {
 			// Headscale must know this identity before it can validate the alias.
-			if _, err := resolveUserIDString(c.Request.Context(), username); err != nil {
+			if _, err := resolveHeadscaleUserID(c.Request.Context(), username); err != nil {
 				writeExitUsersError(c, err)
 				return
 			}

@@ -175,7 +175,7 @@ func putApplicationPorts(c *gin.Context) {
 		// Headscale resolves user aliases while validating the policy, so each
 		// owner must already be synchronized from LLDAP before owner@ is referenced.
 		for _, entry := range requested {
-			if _, err := resolveUserIDString(c.Request.Context(), entry.User); err != nil {
+			if _, err := resolveHeadscaleUserID(c.Request.Context(), entry.User); err != nil {
 				c.JSON(http.StatusBadGateway, response{Code: requestHeadscaleError, Message: fmt.Sprintf("ensure Headscale user %q: %v", entry.User, err)})
 				return
 			}
