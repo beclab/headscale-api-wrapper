@@ -55,9 +55,6 @@ func authenticatedUser(r *http.Request) (string, error) {
 	if asserted := strings.TrimSpace(r.Header.Get("X-BFL-USER")); asserted != "" && asserted != username {
 		log.Printf("warning: X-BFL-USER=%q does not match token username=%q", asserted, username)
 	}
-	if identityMode == identityModeUserID {
-		return username, nil
-	}
 	d, err := loadIdentityDirectory(r.Context())
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errIdentityDirectoryUnavailable, err)

@@ -213,16 +213,14 @@ func (s *headscaleUserSource) applyChanges(ctx context.Context, ch client.Change
 	var desired []client.User
 	var removed []string
 	appendUser := func(user client.User, removing bool) error {
-		name, ok, err := s.syncedUserName(user)
+		name, ok, err := syncedUserName(user)
 		if err != nil || !ok {
 			return err
 		}
-		if identityMode == identityModeUUID {
-			if s.auditNames == nil {
-				s.auditNames = map[string]string{}
-			}
-			s.auditNames[name] = user.ID
+		if s.auditNames == nil {
+			s.auditNames = map[string]string{}
 		}
+		s.auditNames[name] = user.ID
 		if removing {
 			removed = append(removed, name)
 		} else {
@@ -241,20 +239,13 @@ func (s *headscaleUserSource) applyChanges(ctx context.Context, ch client.Change
 		if err := appendUser(update.New, false); err != nil {
 			return err
 		}
-		if identityMode == identityModeUUID && update.Old.UUID != update.New.UUID {
+		if update.Old.UUID != update.New.UUID {
 			if err := appendUser(update.Old, true); err != nil {
 				return err
 			}
 		}
 	}
 	for _, user := range ch.UsersRemoved {
-		if identityMode == identityModeUserID {
-			// Preserve legacy deletion even for names we would not create today.
-			if name := strings.TrimSpace(user.ID); name != "" && name != lldapBootstrapAdmin {
-				removed = append(removed, name)
-			}
-			continue
-		}
 		if err := appendUser(user, true); err != nil {
 			return err
 		}
@@ -264,10 +255,9 @@ func (s *headscaleUserSource) applyChanges(ctx context.Context, ch client.Change
 	return errors.Join(createErr, cleanupErr)
 }
 
-// syncedUserName is the only mode-dependent mapping in the incremental path.
-func (s *headscaleUserSource) syncedUserName(user client.User) (string, bool, error) {
-	if identityMode == identityModeUserID || user.ID == lldapBootstrapAdmin {
-		return s.syncedName(user.ID)
+func syncedUserName(user client.User) (string, bool, error) {
+	if user.ID == lldapBootstrapAdmin {
+		return "", false, nil
 	}
 	if user.ID == "" || user.ID != strings.TrimSpace(user.ID) || user.ID != strings.ToLower(user.ID) {
 		return "", false, errors.New("invalid directory account name")
@@ -338,74 +328,8 @@ func (s *headscaleUserSource) removeUsersFromCurrent(ctx context.Context, names 
 
 func (s *headscaleUserSource) logIdentityRevocation(user headscaleUser, stage, status string) {
 	username, known := s.auditNames[user.Name]
-	uuid := ""
-	if identityMode == identityModeUserID {
-		username, known = user.Name, true
-	} else {
-		uuid = strings.TrimPrefix(user.Name, "u-")
-	}
+	uuid := strings.TrimPrefix(user.Name, "u-")
 	log.Printf("Headscale identity revocation: reason=absent_from_directory stage=%s status=%s username=%q username_known=%t uuid=%q user_id=%q", stage, status, username, known, uuid, user.ID)
-}
-
-func (s *headscaleUserSource) syncedName(id string) (string, bool, error) {
-	name := strings.TrimSpace(id)
-	if name == "" {
-		return "", false, errors.New("LLDAP snapshot contains an empty user id")
-	}
-	if name != id {
-		return "", false, fmt.Errorf("LLDAP user id %q contains surrounding whitespace", id)
-	}
-	if name == lldapBootstrapAdmin {
-		return "", false, nil
-	}
-	// Do not let one unsupported directory name block syncing everyone else.
-	// validateSnapshot still records the name as desired so an existing matching
-	// Headscale user is preserved rather than mistaken for a deleted account.
-	if err := validatePolicyUsername(name); err != nil {
-		log.Printf("Headscale user sync will not create unsupported LLDAP user id %q: %v", name, err)
-		return "", false, nil
-	}
-	return name, true, nil
-}
-
-func (s *headscaleUserSource) validateSnapshot(users []client.User) ([]client.User, map[string]struct{}, error) {
-	seen := make(map[string]struct{}, len(users))
-	desired := make(map[string]struct{}, len(users))
-	filtered := make([]client.User, 0, len(users))
-	hasAdmin := false
-	for _, user := range users {
-		name := strings.TrimSpace(user.ID)
-		if name == "" {
-			return nil, nil, errors.New("LLDAP snapshot contains an empty user id")
-		}
-		if name != user.ID {
-			return nil, nil, fmt.Errorf("LLDAP user id %q contains surrounding whitespace", user.ID)
-		}
-		if _, exists := seen[name]; exists {
-			return nil, nil, fmt.Errorf("LLDAP snapshot contains duplicate user id %q", name)
-		}
-		seen[name] = struct{}{}
-		if name == lldapBootstrapAdmin {
-			hasAdmin = true
-			continue
-		}
-		// Directory presence protects an existing Headscale identity from
-		// deletion even when its name cannot safely be represented in policy.
-		desired[name] = struct{}{}
-		synced, ok, err := s.syncedName(name)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !ok {
-			continue
-		}
-		user.ID = synced
-		filtered = append(filtered, user)
-	}
-	if !hasAdmin {
-		return nil, nil, errors.New("LLDAP snapshot is missing the built-in admin user")
-	}
-	return filtered, desired, nil
 }
 
 func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.User, current map[string]headscaleUser) error {
@@ -415,7 +339,7 @@ func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.Us
 		if err := checkIdentityWrite(ctx); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		name, ok, err := s.syncedUserName(user)
+		name, ok, err := syncedUserName(user)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -426,7 +350,7 @@ func (s *headscaleUserSource) ensureUsers(ctx context.Context, users []client.Us
 		if _, exists := current[name]; exists {
 			continue
 		}
-		id, err := resolveUserIDStringWithCreate(ctx, name, true, user.ID)
+		id, err := ensureHeadscaleUser(ctx, name, user.ID)
 		if err != nil {
 			errs = append(errs, err)
 			continue

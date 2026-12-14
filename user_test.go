@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestResolveUserIDStringWithCreateConcurrentCreate(t *testing.T) {
+func TestEnsureHeadscaleUserConcurrentCreate(t *testing.T) {
 	testIdentityValidated(t)
 	var stateMu sync.Mutex
 	created := false
@@ -29,13 +29,13 @@ func TestResolveUserIDStringWithCreateConcurrentCreate(t *testing.T) {
 		case http.MethodGet:
 			w.Header().Set("Content-Type", "application/json")
 			if created {
-				_, _ = w.Write([]byte(`{"users":[{"id":"42","name":"alice"}]}`))
+				_, _ = w.Write([]byte(`{"users":[{"id":"42","name":"u-` + aliceUUID + `"}]}`))
 			} else {
 				_, _ = w.Write([]byte(`{"users":[]}`))
 			}
 		case http.MethodPost:
 			var body map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["name"] != "alice" {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["name"] != "u-"+aliceUUID || body["displayName"] != "alice" {
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
@@ -65,7 +65,7 @@ func TestResolveUserIDStringWithCreateConcurrentCreate(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			uid, err := resolveUserIDStringWithCreate(context.Background(), "alice", true)
+			uid, err := ensureHeadscaleUser(context.Background(), "u-"+aliceUUID, "alice")
 			if err != nil {
 				errCh <- err
 				return
@@ -88,7 +88,7 @@ func TestResolveUserIDStringWithCreateConcurrentCreate(t *testing.T) {
 	}
 }
 
-func TestResolveUserIDStringDoesNotCreate(t *testing.T) {
+func TestResolveHeadscaleUserIDDoesNotCreate(t *testing.T) {
 	testDirectory(t)
 	created := false
 	reads := 0
@@ -117,7 +117,7 @@ func TestResolveUserIDStringDoesNotCreate(t *testing.T) {
 		url, headers = oldURL, oldHeaders
 	}()
 
-	if _, err := resolveUserIDString(context.Background(), "alice"); err == nil {
+	if _, err := resolveHeadscaleUserID(context.Background(), "alice"); err == nil {
 		t.Fatal("expected missing synchronized user to be rejected")
 	}
 	if created {
@@ -129,22 +129,18 @@ func TestResolveUserIDStringDoesNotCreate(t *testing.T) {
 }
 
 func TestUserLookupFailureKeepsStartupGateOpen(t *testing.T) {
-	for _, mode := range []string{identityModeUserID, identityModeUUID} {
-		t.Run(mode, func(t *testing.T) {
-			testIdentityMode(t, mode)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}))
-			defer server.Close()
-			oldURL := url
-			url = server.URL
-			defer func() { url = oldURL }()
-			if _, err := resolveUserIDStringWithCreate(context.Background(), "alice", false); err == nil {
-				t.Fatal("accepted failed user lookup")
-			}
-			if identityState.Load() != identityValidated {
-				t.Fatal("user-list failure closed the startup gate")
-			}
-		})
+	testIdentityValidated(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	oldURL := url
+	url = server.URL
+	defer func() { url = oldURL }()
+	if _, err := lookupHeadscaleUserID(context.Background(), "u-"+aliceUUID); err == nil {
+		t.Fatal("accepted failed user lookup")
+	}
+	if !identityValidated.Load() {
+		t.Fatal("user-list failure closed the startup gate")
 	}
 }

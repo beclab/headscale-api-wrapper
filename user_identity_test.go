@@ -18,7 +18,7 @@ const aliceUUID = "11111111-1111-3111-8111-111111111111"
 const bobUUID = "22222222-2222-3222-8222-222222222222"
 
 func testDirectory(t *testing.T) *[]client.User {
-	testIdentityMode(t, identityModeUUID)
+	testIdentityValidated(t)
 	t.Helper()
 	users := []client.User{{ID: "admin"}, {ID: "alice", UUID: aliceUUID, CreationDate: "2026-01-01T00:00:00Z"}, {ID: "bob", UUID: bobUUID, CreationDate: "2026-01-01T00:00:00Z"}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,8 +113,8 @@ func TestUUIDPolicyAPIKeepsUsernameContract(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
-func TestUUIDIncrementalSyncReplacesGenerationAndStartupProtectsLegacy(t *testing.T) {
-	testIdentityMode(t, identityModeUUID)
+func TestUUIDIncrementalSyncReplacesGenerationAndStartupSkipsNonUUID(t *testing.T) {
+	testIdentityValidated(t)
 	oldURL := url
 	t.Cleanup(func() { url = oldURL })
 	oldName := "u-" + aliceUUID
@@ -180,11 +180,12 @@ func TestUUIDIncrementalSyncReplacesGenerationAndStartupProtectsLegacy(t *testin
 	if err := source.applyChanges(context.Background(), change); err != nil || len(events) != 0 {
 		t.Fatalf("UUID replacement retry was not idempotent: %v %v", err, events)
 	}
-	users["legacy"] = "9"
-	identityState.Store(identityPending)
+	users["alice"] = "9"
+	identityValidated.Store(false)
 	events = nil
-	if err := source.reconcileSnapshot(context.Background(), snap); err == nil || len(events) != 0 {
-		t.Fatalf("legacy not protected: %v %v", err, events)
+	err := source.reconcileSnapshot(context.Background(), snap)
+	if err != nil || !identityValidated.Load() || users["alice"] != "9" || len(events) != 0 {
+		t.Fatalf("unexpected non-UUID handling: err=%v validated=%t events=%v", err, identityValidated.Load(), events)
 	}
 }
 

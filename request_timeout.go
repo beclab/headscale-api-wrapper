@@ -25,9 +25,6 @@ func lockPolicy(c *gin.Context) bool {
 	select {
 	case policyUpdateMu <- struct{}{}:
 		if ctx.Err() == nil {
-			if identityMode == identityModeUserID {
-				return true
-			}
 			d, err := directoryForContext(ctx)
 			if err != nil {
 				unlockPolicy()

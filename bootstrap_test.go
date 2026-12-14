@@ -16,7 +16,6 @@ import (
 )
 
 func mockBootstrapHeadscale(t *testing.T, handler http.HandlerFunc) {
-	testIdentityValidated(t)
 	t.Helper()
 	server := httptest.NewServer(handler)
 	previous := url
@@ -24,7 +23,8 @@ func mockBootstrapHeadscale(t *testing.T, handler http.HandlerFunc) {
 	t.Cleanup(func() { url = previous; server.Close() })
 }
 
-func TestBootstrapAuthKey(t *testing.T) {
+func TestBootstrapAuthKeyBeforeIdentityValidation(t *testing.T) {
+	testIdentityGate(t, false)
 	const secret = "hskey-auth-test-secret"
 	called := 0
 	mockBootstrapHeadscale(t, func(w http.ResponseWriter, r *http.Request) {
@@ -60,8 +60,7 @@ func TestBootstrapAuthKey(t *testing.T) {
 			return "", errors.New("invalid audience or token")
 		}
 	}
-	router := gin.New()
-	registerBootstrap(router)
+	router := newAPIRouter()
 	for _, tc := range []struct {
 		token  string
 		status int
@@ -78,6 +77,9 @@ func TestBootstrapAuthKey(t *testing.T) {
 		if tc.status == 200 && (w.Body.String() != secret || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain")) {
 			t.Fatal("expected plain text key")
 		}
+	}
+	if identityValidated.Load() {
+		t.Fatal("bootstrap opened user identity gate")
 	}
 	if called != 1 {
 		t.Fatalf("Headscale called %d times", called)

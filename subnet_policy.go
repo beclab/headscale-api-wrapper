@@ -487,7 +487,7 @@ func putSubnetAccess(c *gin.Context) {
 	if changed {
 		for _, r := range rules {
 			for _, user := range r.Users {
-				if _, err = resolveUserIDString(c.Request.Context(), user); err != nil {
+				if _, err = resolveHeadscaleUserID(c.Request.Context(), user); err != nil {
 					writeSubnetRouterError(c, err)
 					return
 				}

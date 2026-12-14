@@ -223,46 +223,42 @@ func TestTokenVerificationFailureStatus(t *testing.T) {
 		{name: "empty username", status: 200, body: `{"username":" "}`, want: 503},
 		{name: "transport failure", transportFailure: true, want: 503},
 	}
-	for _, mode := range []string{identityModeUserID, identityModeUUID} {
-		t.Run(mode, func(t *testing.T) {
-			testIdentityMode(t, mode)
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						if r.URL.Path != "/verify" {
-							t.Error("failed verification reached directory or Headscale")
-							w.WriteHeader(500)
-							return
-						}
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(tc.status)
-						_, _ = w.Write([]byte(tc.body))
-					}))
-					t.Cleanup(server.Close)
-					t.Setenv("TOKEN_VERIFY_URL", server.URL+"/verify")
-					t.Setenv("LLDAP_READONLY_URL", server.URL+"/directory")
-					oldURL := url
-					url = server.URL + "/headscale"
-					t.Cleanup(func() { url = oldURL })
-					if tc.transportFailure {
-						server.Close()
-					}
-					router := gin.New()
-					router.GET("/protected", requireAuthenticatedUser(), func(c *gin.Context) { c.Status(204) })
-					router.GET("/preauthkey", getPreAuthKey)
-					for _, path := range []string{"/protected", "/preauthkey"} {
-						req := httptest.NewRequest(http.MethodGet, path, nil)
-						req.Header.Set("X-Authorization", "test-token")
-						resp := httptest.NewRecorder()
-						router.ServeHTTP(resp, req)
-						if resp.Code != tc.want {
-							t.Fatalf("%s: got %d want %d: %s", path, resp.Code, tc.want, resp.Body.String())
-						}
-					}
-					if identityState.Load() != identityValidated {
-						t.Fatal("verification failure closed startup gate")
-					}
-				})
+	testIdentityValidated(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/verify" {
+					t.Error("failed verification reached directory or Headscale")
+					w.WriteHeader(500)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("TOKEN_VERIFY_URL", server.URL+"/verify")
+			t.Setenv("LLDAP_READONLY_URL", server.URL+"/directory")
+			oldURL := url
+			url = server.URL + "/headscale"
+			t.Cleanup(func() { url = oldURL })
+			if tc.transportFailure {
+				server.Close()
+			}
+			router := gin.New()
+			router.GET("/protected", requireAuthenticatedUser(), func(c *gin.Context) { c.Status(204) })
+			router.GET("/preauthkey", getPreAuthKey)
+			for _, path := range []string{"/protected", "/preauthkey"} {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set("X-Authorization", "test-token")
+				resp := httptest.NewRecorder()
+				router.ServeHTTP(resp, req)
+				if resp.Code != tc.want {
+					t.Fatalf("%s: got %d want %d: %s", path, resp.Code, tc.want, resp.Body.String())
+				}
+			}
+			if !identityValidated.Load() {
+				t.Fatal("verification failure closed startup gate")
 			}
 		})
 	}
@@ -290,7 +286,7 @@ func TestAuthenticationStatusDistinguishesDirectoryFailure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			testIdentityMode(t, identityModeUUID)
+			testIdentityValidated(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.invalidToken {
 					t.Error("invalid token reached directory")
@@ -327,7 +323,7 @@ func TestAuthenticationStatusDistinguishesDirectoryFailure(t *testing.T) {
 					t.Fatalf("%s: got %d want %d: %s", path, resp.Code, tc.want, resp.Body.String())
 				}
 			}
-			if identityState.Load() != identityValidated {
+			if !identityValidated.Load() {
 				t.Fatal("request failure closed startup gate")
 			}
 		})
