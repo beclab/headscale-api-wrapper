@@ -12,7 +12,7 @@ import (
 
 func TestDeviceHelpersFilterOwnershipAndUseRESTPaths(t *testing.T) {
 	testDirectory(t)
-	preAuthKey := map[string]any{"id": "3", "key": "test-key", "used": true, "future": "keep", "user": map[string]string{"id": "41", "name": "u-" + aliceUUID}}
+	preAuthKey := map[string]any{"id": "3", "ephemeral": true, "key": "test-key", "used": true, "future": "keep", "user": map[string]string{"id": "41", "name": "u-" + aliceUUID}}
 	nodes := []map[string]any{
 		{"id": "1", "name": "alice-laptop", "preAuthKey": preAuthKey, "user": map[string]string{"id": "41", "name": "u-" + aliceUUID}},
 		{"id": "2", "name": "bob-laptop", "user": map[string]string{"id": "42", "name": "u-" + bobUUID}},
@@ -51,7 +51,7 @@ func TestDeviceHelpersFilterOwnershipAndUseRESTPaths(t *testing.T) {
 	assertPresentedNode := func(node map[string]any) {
 		t.Helper()
 		owner := node["user"].(map[string]any)
-		wantKey := map[string]any{"id": "3", "key": "test-key", "used": true, "future": "keep", "user": map[string]any{"id": "41", "name": "alice"}}
+		wantKey := map[string]any{"id": "3", "ephemeral": true, "key": "test-key", "used": true, "future": "keep", "user": map[string]any{"id": "41", "name": "alice"}}
 		if owner["name"] != "alice" || owner["id"] != "41" || !reflect.DeepEqual(node["preAuthKey"], wantKey) {
 			t.Fatalf("incorrect node user presentation: %#v", node)
 		}

@@ -157,7 +157,7 @@ func main() {
 		router.SetTrustedProxies(nil)
 		router.Use(identityWriteGuard())
 
-		router.GET(proxyPrefix+preauthkeyStr, getPreAuthKey)
+		registerPreAuthKeys(router)
 
 		go func() {
 			if err := router.Run(":9000"); err != nil {
@@ -283,21 +283,12 @@ func newAPIRouter() *gin.Engine {
 }
 
 func getPreAuthKey(c *gin.Context) {
-	username, err := authenticatedUser(c.Request)
-	if err != nil {
-		c.JSON(authenticationStatus(err), response{Code: requestHeadscaleError, Message: err.Error()})
+	ephemeral := c.DefaultQuery("ephemeral", "false")
+	if ephemeral != "false" && ephemeral != "true" {
+		c.JSON(http.StatusBadRequest, response{Code: requestHeadscaleError, Message: "ephemeral must be true or false"})
 		return
 	}
-	available, err := verifyOlaresUserAvailable(c.Request.Context(), username)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, response{Code: requestHeadscaleError, Message: err.Error()})
-		return
-	}
-	if !available {
-		c.JSON(http.StatusForbidden, response{Code: requestHeadscaleError, Message: "Olares user is not available"})
-		return
-	}
-
+	username := c.GetString(authenticatedUserContextKey)
 	uid, err := resolveHeadscaleUserID(c.Request.Context(), username)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, response{Code: requestHeadscaleError, Message: err.Error()})
@@ -306,7 +297,7 @@ func getPreAuthKey(c *gin.Context) {
 	data := createPreAuthKeyRequest{
 		User:       uid,
 		Reusable:   false,
-		Ephemeral:  false,
+		Ephemeral:  ephemeral == "true",
 		Expiration: time.Now().UTC().Add(userPreAuthKeyLifetime).Format(time.RFC3339),
 	}
 	resp, err := createPreAuthKey(c.Request.Context(), &data, preauthkeyStr)

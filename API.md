@@ -29,7 +29,7 @@
 
 `/headscale/*` 业务接口：
 
-- 直连地址：`http://headscale-server-svc.os-network:8000`
+- 第 3 节预授权 Key 接口直连地址为 `http://headscale-authkey-svc.os-network:9000`，其他业务接口使用 `http://headscale-server-svc.os-network:8000`。
 - 经 Olares provider 调用：使用当前用户对应的 provider 入口
 - 用户身份：`X-Authorization: Bearer <Olares AccessToken>`
 - 经 provider 调用时还要带：`Authorization: Bearer <provider ServiceAccount token>`
@@ -132,6 +132,10 @@ Content-Type: application/json
 
 ## 3. 用户注册 key（Vault / LarePass）
 
+签发、查询和作废都要求当前 Olares 用户处于 `Created` 状态且未进入删除流程。账号不可用时返回 403，账号状态查询失败时返回 502。身份初始化尚未完成时，签发和作废返回 503。
+
+查询列表或作废时，如果 Headscale 请求失败、返回非 200 状态或列表格式异常，Wrapper 返回 502。错误日志记录失败类别和可用的 HTTP 状态码，不记录 Key 响应体。
+
 ### 获取当前用户的 preauthkey
 
 ```http
@@ -139,7 +143,7 @@ GET http://headscale-authkey-svc.os-network:9000/headscale/preauthkey
 X-Authorization: Bearer <Olares AccessToken>
 ```
 
-无请求体、无用户名参数。服务端根据 AccessToken 确定当前用户。
+无请求体、无用户名参数。服务端根据 AccessToken 确定当前用户。可选查询参数 `ephemeral=true` 用于注册临时节点，省略或传 `false` 时注册普通节点，其他值返回 400。
 
 注册时使用响应中的 `data.preAuthKey.key`：
 
@@ -160,9 +164,29 @@ X-Authorization: Bearer <Olares AccessToken>
 
 每次请求都会生成新的 key，有效期为 5 分钟（以响应中的 `expiration` 为准），仅可用于一次设备注册。每台设备注册前应单独获取 key；过期或已使用后需重新获取。该有效期限制注册凭证，不是已注册设备的在线时长。此前已签发的 key 不会自动失效。
 
+### 查询当前用户的预授权 Key
+
+```http
+GET http://headscale-authkey-svc.os-network:9000/headscale/preauthkeys
+X-Authorization: Bearer <Olares AccessToken>
+```
+
+`data.preAuthKeys` 是当前用户的 Key 元数据数组，包含 `id`、`reusable`、`ephemeral`、`used`、`expiration`、`createdAt`，不含密钥内容。没有记录时返回空数组。
+
+### 作废当前用户的预授权 Key
+
+```http
+POST http://headscale-authkey-svc.os-network:9000/headscale/preauthkey/123/expire
+X-Authorization: Bearer <Olares AccessToken>
+```
+
+路径中的 `123` 为十进制正整数 Key ID，允许前导零（`01` 等同于 `1`），无请求体。成功返回 `{"code":0,"message":"","data":{}}`。无效 ID 返回 400，记录不存在或属于其他用户时返回 404。作废 Key 不会删除已注册节点。
+
 ## 4. 设备接口（当前用户自己的设备）
 
 ### 查询设备
+
+上游有关联的注册 Key 时，节点保留 `preAuthKey.id` 和 `preAuthKey.ephemeral`。没有关联 Key 时，`preAuthKey` 可能缺失或为 null。
 
 ```http
 GET /headscale/node
