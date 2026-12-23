@@ -49,10 +49,10 @@ func TestPreAuthKeyIsSingleUseAndShortLived(t *testing.T) {
 	defer server.Close()
 	url = server.URL
 	router := gin.New()
-	router.GET("/headscale/preauthkey", getPreAuthKey)
+	registerPreAuthKeys(router)
 	before := time.Now().UTC()
-	for i := 0; i < 2; i++ {
-		request := httptest.NewRequest(http.MethodGet, "/headscale/preauthkey", nil)
+	for _, query := range []string{"", "?ephemeral=false", "?ephemeral=true"} {
+		request := httptest.NewRequest(http.MethodGet, "/headscale/preauthkey"+query, nil)
 		request.Header.Set("X-Authorization", "Bearer alice-token")
 		request.Header.Set("X-BFL-USER", "bob")
 		response := httptest.NewRecorder()
@@ -78,11 +78,18 @@ func TestPreAuthKeyIsSingleUseAndShortLived(t *testing.T) {
 		}
 	}
 	after := time.Now().UTC()
-	if len(issued) != 2 {
+	bad := httptest.NewRequest(http.MethodGet, "/headscale/preauthkey?ephemeral=invalid", nil)
+	bad.Header.Set("X-Authorization", "Bearer alice-token")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, bad)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid ephemeral: status=%d", rec.Code)
+	}
+	if len(issued) != 3 {
 		t.Fatalf("created %d keys, want a fresh key for each request", len(issued))
 	}
-	for _, request := range issued {
-		if request.User != "42" || request.Reusable || request.Ephemeral || len(request.AclTags) != 0 {
+	for i, request := range issued {
+		if request.User != "42" || request.Reusable || request.Ephemeral != (i == 2) || len(request.AclTags) != 0 {
 			t.Fatalf("unexpected key registration properties: %+v", request)
 		}
 		expiration, err := time.Parse(time.RFC3339, request.Expiration)
@@ -97,32 +104,25 @@ func TestPreAuthKeyIsSingleUseAndShortLived(t *testing.T) {
 }
 
 func TestPreAuthKeyRejectsUnavailableOlaresUser(t *testing.T) {
-	testDirectory(t)
-	gin.SetMode(gin.TestMode)
-	originalVerifyToken := verifySessionToken
-	originalVerifyAvailable := verifyOlaresUserAvailable
-	t.Cleanup(func() {
-		verifySessionToken = originalVerifyToken
-		verifyOlaresUserAvailable = originalVerifyAvailable
-	})
-	verifySessionToken = func(context.Context, string) (tokenClaims, error) {
-		return tokenClaims{Username: "alice", IssuedAt: 1767225601}, nil
-	}
-	verifyOlaresUserAvailable = func(_ context.Context, username string) (bool, error) {
-		if username != "alice" {
-			t.Fatalf("username = %q, want alice", username)
-		}
-		return false, nil
-	}
-
+	setupPreAuthKeyUser(t)
 	router := gin.New()
-	router.GET("/headscale/preauthkey", getPreAuthKey)
-	request := httptest.NewRequest(http.MethodGet, "/headscale/preauthkey", nil)
-	request.Header.Set("X-Authorization", "Bearer old-token")
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	if response.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusForbidden, response.Body.String())
+	registerPreAuthKeys(router)
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{nil, http.StatusForbidden},
+		{errors.New("Olares unavailable"), http.StatusBadGateway},
+	} {
+		verifyOlaresUserAvailable = func(_ context.Context, username string) (bool, error) {
+			if username != "alice" {
+				t.Fatalf("username = %q, want alice", username)
+			}
+			return false, tc.err
+		}
+		requestPreAuthKey(t, router, "GET", "preauthkey", tc.status)
+		requestPreAuthKey(t, router, "GET", "preauthkeys", tc.status)
+		requestPreAuthKey(t, router, "POST", "preauthkey/1/expire", tc.status)
 	}
 }
 
@@ -247,8 +247,8 @@ func TestTokenVerificationFailureStatus(t *testing.T) {
 			}
 			router := gin.New()
 			router.GET("/protected", requireAuthenticatedUser(), func(c *gin.Context) { c.Status(204) })
-			router.GET("/preauthkey", getPreAuthKey)
-			for _, path := range []string{"/protected", "/preauthkey"} {
+			registerPreAuthKeys(router)
+			for _, path := range []string{"/protected", "/headscale/preauthkey"} {
 				req := httptest.NewRequest(http.MethodGet, path, nil)
 				req.Header.Set("X-Authorization", "test-token")
 				resp := httptest.NewRecorder()
@@ -313,8 +313,8 @@ func TestAuthenticationStatusDistinguishesDirectoryFailure(t *testing.T) {
 			}
 			router := gin.New()
 			router.GET("/protected", requireAuthenticatedUser(), func(c *gin.Context) { c.Status(204) })
-			router.GET("/preauthkey", getPreAuthKey)
-			for _, path := range []string{"/protected", "/preauthkey"} {
+			registerPreAuthKeys(router)
+			for _, path := range []string{"/protected", "/headscale/preauthkey"} {
 				req := httptest.NewRequest(http.MethodGet, path, nil)
 				req.Header.Set("X-Authorization", "test-token")
 				resp := httptest.NewRecorder()
