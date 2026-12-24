@@ -186,6 +186,7 @@ func newAuthKeyRouter() *gin.Engine {
 	router.SetTrustedProxies(nil)
 	router.Use(identityWriteGuard())
 	registerPreAuthKeys(router)
+	registerVault(router)
 	return router
 }
 
