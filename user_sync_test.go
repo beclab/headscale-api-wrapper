@@ -623,7 +623,7 @@ func TestUUIDReconcileFailuresDoNotBlockCreation(t *testing.T) {
 	if len(b.writes) < 2 || b.writes[0] != "PUT /policy" {
 		t.Fatalf("write order=%v", b.writes)
 	}
-	if _, err := createPreAuthKey(context.Background(), &createPreAuthKeyRequest{User: b.users[newName]}, preauthkeyStr); err != nil {
+	if err := createPreAuthKey(context.Background(), userKeyRequest(b.users[newName], false), &struct{}{}); err != nil {
 		t.Fatal(err)
 	}
 	b.failCleanup = false

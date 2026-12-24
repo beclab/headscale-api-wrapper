@@ -65,6 +65,10 @@ var proxyPrefix string = "/headscale"
 
 const authenticatedUserContextKey = "authenticated-user"
 
+func (n nodeIdentity) ownedBy(userID string) bool {
+	return userID != "" && n.User.ID == userID && len(n.ForcedTags) == 0 && len(n.Tags) == 0
+}
+
 func restyResponseError(operation string, resp *resty.Response) error {
 	if resp == nil {
 		log.Printf("%s failed: empty response", operation)
@@ -152,19 +156,12 @@ func main() {
 		log.Fatalf("configure split DNS zone sync: %v", err)
 	}
 
-	{
-		router := gin.Default()
-		router.SetTrustedProxies(nil)
-		router.Use(identityWriteGuard())
-
-		registerPreAuthKeys(router)
-
-		go func() {
-			if err := router.Run(":9000"); err != nil {
-				log.Fatalf("preauthkey server failed: %v", err)
-			}
-		}()
-	}
+	authKeyRouter := newAuthKeyRouter()
+	go func() {
+		if err := authKeyRouter.Run(":9000"); err != nil {
+			log.Fatalf("preauthkey server failed: %v", err)
+		}
+	}()
 
 	router := newAPIRouter()
 
@@ -182,6 +179,14 @@ func main() {
 	if err := router.Run(":8000"); err != nil {
 		log.Fatalf("API server failed: %v", err)
 	}
+}
+
+func newAuthKeyRouter() *gin.Engine {
+	router := gin.Default()
+	router.SetTrustedProxies(nil)
+	router.Use(identityWriteGuard())
+	registerPreAuthKeys(router)
+	return router
 }
 
 func newAPIRouter() *gin.Engine {
@@ -283,9 +288,8 @@ func newAPIRouter() *gin.Engine {
 }
 
 func getPreAuthKey(c *gin.Context) {
-	ephemeral := c.DefaultQuery("ephemeral", "false")
-	if ephemeral != "false" && ephemeral != "true" {
-		c.JSON(http.StatusBadRequest, response{Code: requestHeadscaleError, Message: "ephemeral must be true or false"})
+	ephemeral, ok := preAuthKeyEphemeral(c)
+	if !ok {
 		return
 	}
 	username := c.GetString(authenticatedUserContextKey)
@@ -294,14 +298,8 @@ func getPreAuthKey(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, response{Code: requestHeadscaleError, Message: err.Error()})
 		return
 	}
-	data := createPreAuthKeyRequest{
-		User:       uid,
-		Reusable:   false,
-		Ephemeral:  ephemeral == "true",
-		Expiration: time.Now().UTC().Add(userPreAuthKeyLifetime).Format(time.RFC3339),
-	}
-	resp, err := createPreAuthKey(c.Request.Context(), &data, preauthkeyStr)
-	if err != nil {
+	var resp any
+	if err := createPreAuthKey(c.Request.Context(), userKeyRequest(uid, ephemeral), &resp); err != nil {
 		c.JSON(http.StatusInternalServerError, response{Code: requestHeadscaleError, Message: err.Error()})
 		return
 	}
@@ -364,24 +362,28 @@ func ensureHeadscaleUser(ctx context.Context, name, displayName string) (string,
 	return "", lookupErr
 }
 
-func createPreAuthKey(ctx context.Context, data *createPreAuthKeyRequest, urlSuffix string) (interface{}, error) {
+func userKeyRequest(uid string, ephemeral bool) createPreAuthKeyRequest {
+	return createPreAuthKeyRequest{
+		User:       uid,
+		Reusable:   false,
+		Ephemeral:  ephemeral,
+		Expiration: time.Now().UTC().Add(userPreAuthKeyLifetime).Format(time.RFC3339),
+	}
+}
+
+func createPreAuthKey(ctx context.Context, data createPreAuthKeyRequest, result any) error {
 	if err := checkIdentityWrite(ctx); err != nil {
-		return nil, err
+		return err
 	}
-	var result interface{}
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
-		SetBody(data).
-		SetResult(&result).
-		Post(url + urlSuffix)
-	if err != nil {
-		return nil, restyRequestError("createPreAuthKey", err)
+		SetBody(data).Post(url + preauthkeyStr)
+	if err := checkHeadscaleResponse("createPreAuthKey", resp, err); err != nil {
+		return err
 	}
-
-	if resp == nil || resp.StatusCode() != 200 {
-		return nil, restyResponseError("createPreAuthKey", resp)
+	if err := json.Unmarshal(resp.Body(), result); err != nil {
+		return fmt.Errorf("invalid Headscale preauth key response")
 	}
-
-	return result, nil
+	return nil
 }
 
 func listDevices(ctx context.Context) (listNodesAPIResponse, error) {
@@ -389,12 +391,8 @@ func listDevices(ctx context.Context) (listNodesAPIResponse, error) {
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetResult(&result).
 		Get(url + nodePath)
-	if err != nil {
-		return listNodesAPIResponse{}, restyRequestError("getDevices", err)
-	}
-
-	if resp == nil || resp.StatusCode() != 200 {
-		return listNodesAPIResponse{}, restyResponseError("getDevices", resp)
+	if err := checkHeadscaleResponse("getDevices", resp, err); err != nil {
+		return listNodesAPIResponse{}, err
 	}
 
 	if result.Nodes == nil {
@@ -419,7 +417,7 @@ func getDevicesForUser(ctx context.Context, username string) (listNodesAPIRespon
 		if err := json.Unmarshal(rawNode, &node); err != nil {
 			return listNodesAPIResponse{}, fmt.Errorf("decode node identity failed: %w", err)
 		}
-		if node.User.ID == userID && len(node.ForcedTags) == 0 && len(node.Tags) == 0 {
+		if node.ownedBy(userID) {
 			var fields map[string]json.RawMessage
 			if err := json.Unmarshal(rawNode, &fields); err != nil {
 				return listNodesAPIResponse{}, err
@@ -467,6 +465,10 @@ func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return headscaleUserOwnsNode(ctx, userID, nodeID)
+}
+
+func headscaleUserOwnsNode(ctx context.Context, userID, nodeID string) (bool, error) {
 	result, err := listDevices(ctx)
 	if err != nil {
 		return false, err
@@ -478,7 +480,7 @@ func userOwnsNode(ctx context.Context, username, nodeID string) (bool, error) {
 			return false, fmt.Errorf("decode node identity failed: %w", err)
 		}
 		if node.ID == nodeID {
-			return node.User.ID == userID && len(node.ForcedTags) == 0 && len(node.Tags) == 0, nil
+			return node.ownedBy(userID), nil
 		}
 	}
 
@@ -493,12 +495,8 @@ func removeDevice(ctx context.Context, nodeID string) (interface{}, error) {
 	resp, err := resty.New().SetTimeout(downstreamTimeout).R().SetContext(ctx).SetHeaders(headers).
 		SetResult(&result).
 		Delete(url + "/node/" + neturl.PathEscape(nodeID))
-	if err != nil {
-		return nil, restyRequestError("removeDevice", err)
-	}
-
-	if resp == nil || resp.StatusCode() != 200 {
-		return nil, restyResponseError("removeDevice", resp)
+	if err := checkHeadscaleResponse("removeDevice", resp, err); err != nil {
+		return nil, err
 	}
 
 	return result, nil
