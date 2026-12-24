@@ -22,6 +22,7 @@
 - [8. Olares 用户与 LAN 组（owner）](#8-olares-用户与-lan-组owner)
   - [查询可授权用户](#查询可授权用户)
   - [LAN 组](#lan-组)
+- [9. Vault 服务接口](#9-vault-服务接口)
 
 ## 1. 调用前先确认
 
@@ -131,6 +132,8 @@ Content-Type: application/json
 
 
 ## 3. 用户注册 key（Vault / LarePass）
+
+本节保留当前用户的调用方式。Vault 使用服务身份按用户 UUID 操作时见[第 9 节](#9-vault-服务接口)。
 
 签发、查询和作废都要求当前 Olares 用户处于 `Created` 状态且未进入删除流程。账号不可用时返回 403，账号状态查询失败时返回 502。身份初始化尚未完成时，签发和作废返回 503。
 
@@ -398,3 +401,24 @@ Content-Type: application/json
 - 成员必须是可用的 Olares 用户
 - DELETE 不需要请求体；组被访问规则引用时返回 `409`
 - 删除被引用的组前，先从所有 subnet access 规则中移除组引用；不需要先清空成员
+
+## 9. Vault 服务接口
+
+供 `vault-server` 在集群内直接调用。路径前缀为
+`http://headscale-authkey-svc.os-network:9000/internal/vault/users/{uuid}`。
+
+- 使用 `Authorization: Bearer <ServiceAccount token>`。Wrapper 通过 Kubernetes TokenReview 校验受众 `headscale-authkey-svc.os-network.svc`，只允许 `system:serviceaccount:os-framework:bfl-vault`。调用端需挂载该受众的 projected ServiceAccount token 并在轮换后重新读取。用户令牌和系统节点的 bootstrap 令牌均不能代替它。
+- `{uuid}` 取自原用户的 `bytetrade.io/lldap-user-uuid`，使用小写、带连字符的 LLDAP UUID。请勿传入用户名、User CR 的 `metadata.uid` 或 Headscale 数字 ID。Wrapper 按 `u-<uuid>` 查找现有 Headscale 用户，再用数字 ID 校验归属。不会创建用户或按同名新账号回退。
+- 以下路径相对于上述前缀，无请求体。响应遵循第 1.2 节，节点和 Key ID 均为十进制正整数字符串。
+
+| 方法 | 路径 | 成功响应和用途 |
+| --- | --- | --- |
+| POST | `/preauthkey` | `data.preAuthKey` 包含 `id`、`key`、`expiration`、`reusable=false` 和 `ephemeral`。有效期 5 分钟，只可注册一次。可选 `?ephemeral=true` 用于临时节点，默认 `false`。 |
+| GET | `/preauthkeys` | `data.preAuthKeys` 返回第 3 节所列的 Key 元数据，包含使用状态和过期时间，不返回密钥。 |
+| POST | `/preauthkey/{id}/expire` | 作废该用户未使用的 Key，返回 `data={}`。已使用时返回 `409`。 |
+| GET | `/node` | `data.nodes` 包含在线和离线节点。每项返回 `id` 和 `preAuthKey`。后者为 `{"id":"17","ephemeral":true}` 这样的关联信息，无关联时为 `null`。 |
+| DELETE | `/node/{nodeID}` | 仅删除该用户的指定节点，返回 `data={}`。作废未使用的 Key 需单独调用上面的接口。 |
+
+签发要求 LLDAP 中仍有该 UUID，且对应 Olares 用户处于 `Created` 状态、未进入删除流程。每次签发都会生成新 Key，只有签发响应包含明文，请勿记录响应体。列举和清理只依赖原 Headscale 身份，用户从目录删除后仍可操作其残留资源。带标签的节点和 Key 不参与这组接口的列举和清理。
+
+首次身份同步完成前，写请求返回 `503`。令牌缺失或校验失败返回 `401`，服务身份不匹配或签发时账号不可用返回 `403`。Headscale 用户不存在、指定资源不存在或不属于该用户时返回 `404`。上游读取失败返回 `502`，不能当作空列表。清理过程中若有并发注册，请重新列举 Key 和节点确认结果。
